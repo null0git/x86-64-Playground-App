@@ -1,11 +1,15 @@
 import React, { useState } from 'react';
-import { X, Copy, Check, Download, Monitor, Laptop, Terminal } from 'lucide-react';
+import { X, Copy, Check, Download, Monitor, Laptop, Terminal, RefreshCw } from 'lucide-react';
+import { CURRENT_APP_VERSION, UpdateCheckState } from '../hooks/useDesktopBridge';
 
 interface DesktopBuildModalProps {
   open: boolean;
   onClose: () => void;
   canInstallPWA: boolean;
   onInstallPWA: () => void;
+  isTauri?: boolean;
+  updateState?: UpdateCheckState;
+  onCheckUpdates?: (repoSlug?: string) => void;
 }
 
 type OsTab = 'windows' | 'macos' | 'linux';
@@ -36,9 +40,13 @@ export const DesktopBuildModal: React.FC<DesktopBuildModalProps> = ({
   onClose,
   canInstallPWA,
   onInstallPWA,
+  isTauri,
+  updateState,
+  onCheckUpdates,
 }) => {
   const [osTab, setOsTab] = useState<OsTab>('windows');
   const [copied, setCopied] = useState(false);
+  const [repoSlug, setRepoSlug] = useState('');
 
   if (!open) return null;
 
@@ -160,9 +168,32 @@ export const DesktopBuildModal: React.FC<DesktopBuildModalProps> = ({
             </div>
           </div>
 
-          {/* Low RAM architecture comparison */}
-          <div className="border-t border-[var(--border-hairline)] pt-3">
-            <div className="grid grid-cols-3 gap-3 text-xs">
+          {/* File associations + optional manual update check */}
+          <div className="space-y-2.5 border-t border-[var(--border-hairline)] pt-3 text-xs">
+            <div className="text-[11px] text-[var(--text-muted)]">
+              Native installers register OS file associations for <code className="font-mono">.asm</code>, <code className="font-mono">.nasm</code>, <code className="font-mono">.s</code>, <code className="font-mono">.fasm</code>, and <code className="font-mono">.elf</code> files{isTauri ? ' (running in Tauri desktop shell).' : '.'}
+            </div>
+            {onCheckUpdates && (
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  value={repoSlug}
+                  onChange={(e) => setRepoSlug(e.target.value)}
+                  placeholder="owner/repo (optional GitHub Releases check)"
+                  className="h-7 min-w-[210px] flex-1 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 font-mono text-[11px] text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)] focus:border-[var(--accent)]"
+                />
+                <button
+                  type="button"
+                  onClick={() => onCheckUpdates(repoSlug)}
+                  disabled={updateState?.status === 'checking'}
+                  className="inline-flex h-7 items-center gap-1.5 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 whitespace-nowrap"
+                >
+                  <RefreshCw className={`h-3 w-3 ${updateState?.status === 'checking' ? 'animate-spin' : ''}`} />
+                  Check Updates (v{CURRENT_APP_VERSION})
+                </button>
+              </div>
+            )}
+            <div className="grid grid-cols-3 gap-3 pt-1">
               <div>
                 <div className="text-[var(--text-muted)]">Installer Size</div>
                 <div className="mt-0.5 font-mono font-semibold text-[var(--text-primary)] tabular-nums">

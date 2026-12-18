@@ -207,6 +207,7 @@ function substituteMacroParams(
 
 /**
  * Expands NASM-style preprocessor directives:
+ *   %include "file.asm"
  *   %define NAME VALUE
  *   %assign NAME EXPR
  *   %undef NAME
@@ -214,13 +215,30 @@ function substituteMacroParams(
  *   %macro NAME [min[-max]] ... %endmacro  (with %1..%N, %0, %%local labels)
  *   %rep COUNT ... %endrep  (with %exitrep)
  */
-export function preprocessAssembly(source: string): PreprocessResult {
+export function preprocessAssembly(
+  source: string,
+  includes?: Record<string, string>,
+): PreprocessResult {
   const diagnostics: Diagnostic[] = [];
   const macros = new Map<string, MacroDef>();
   const defines = new Map<string, string>();
   const out: ExpandedLine[] = [];
+  const includeStack = new Set<string>();
   let localCounter = 0;
   let repExpansions = 0;
+
+  const resolveInclude = (rawName: string): { key: string; content: string } | null => {
+    if (!includes) return null;
+    const norm = rawName.trim().replace(/^\.\//, '');
+    if (includes[norm] !== undefined) return { key: norm, content: includes[norm] };
+    const lower = norm.toLowerCase();
+    for (const [k, v] of Object.entries(includes)) {
+      if (k.trim().replace(/^\.\//, '').toLowerCase() === lower) {
+        return { key: k, content: v };
+      }
+    }
+    return null;
+  };
 
   const processBlock = (
     rawLines: { text: string; sourceLine: number }[],
@@ -287,6 +305,37 @@ export function preprocessAssembly(source: string): PreprocessResult {
       if (/^%exitrep\b/i.test(trimmed)) {
         if (inRep) return true; // signal early exit from %rep loop
         diagnostics.push({ line: sourceLine, severity: 'warning', message: '%exitrep used outside %rep block.' });
+        continue;
+      }
+
+      // %include "file.asm" / .include "file.s"
+      const incMatch = trimmed.match(/^(?:%include|\.include)\s+["']([^"']+)["']/i);
+      if (incMatch) {
+        const found = resolveInclude(incMatch[1]);
+        if (!found) {
+          diagnostics.push({
+            line: sourceLine,
+            severity: 'error',
+            message: `Included file "${incMatch[1]}" not found in workspace tabs.`,
+          });
+          continue;
+        }
+        const keyLower = found.key.toLowerCase();
+        if (includeStack.has(keyLower)) {
+          diagnostics.push({
+            line: sourceLine,
+            severity: 'error',
+            message: `Circular %include detected: "${found.key}".`,
+          });
+          continue;
+        }
+        includeStack.add(keyLower);
+        const incLines = found.content.split(/\r?\n/).map((text) => ({
+          text,
+          sourceLine,
+        }));
+        processBlock(incLines, depth + 1, false);
+        includeStack.delete(keyLower);
         continue;
       }
 
@@ -418,6 +467,45 @@ export function preprocessAssembly(source: string): PreprocessResult {
           sourceLine,
         }));
         processBlock(expandedBody, depth + 1, false);
+        continue;
+      }
+
+      // %macro with missing/invalid syntax
+      if (/^%macro\b/i.test(trimmed) && !/^%macro\s+([_a-zA-Z][_a-zA-Z0-9]*)\s+(\d+)(?:-(\d+|\*))?/i.test(trimmed)) {
+        diagnostics.push({
+          line: sourceLine,
+          severity: 'error',
+          message: `Invalid %macro syntax: "${trimmed}". Expected: %macro name argCount`,
+        });
+        continue;
+      }
+
+      // Stray %endmacro / %endrep
+      if (/^%endmacro\b/i.test(trimmed)) {
+        diagnostics.push({
+          line: sourceLine,
+          severity: 'error',
+          message: '%endmacro without matching %macro.',
+        });
+        continue;
+      }
+      if (/^%endrep\b/i.test(trimmed)) {
+        diagnostics.push({
+          line: sourceLine,
+          severity: 'error',
+          message: '%endrep without matching %rep.',
+        });
+        continue;
+      }
+
+      // Unknown % preprocessor directive
+      if (/^%[a-zA-Z_][a-zA-Z0-9_]*/.test(trimmed)) {
+        const dir = trimmed.match(/^(%[a-zA-Z_][a-zA-Z0-9_]*)/)![1];
+        diagnostics.push({
+          line: sourceLine,
+          severity: 'error',
+          message: `Unknown preprocessor directive "${dir}".`,
+        });
         continue;
       }
 

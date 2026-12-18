@@ -1,14 +1,20 @@
 import {
+  BranchStat,
   CPUFlags,
   CPUSnapshot,
   CallFrame,
   CompiledProgram,
   GP_REGISTERS,
   MemoryHeatEntry,
+  MemoryWatchpoint,
+  OpenFdInfo,
   Operand,
   RegisterName,
   RunStatus,
+  VfsFile,
+  XMM_COUNT,
 } from './types';
+import { evalDebugExpr } from './expr';
 
 const MASK_8 = 0xffn;
 const MASK_16 = 0xffffn;
@@ -97,9 +103,60 @@ function emptyFlags(): CPUFlags {
   return { cf: false, pf: false, af: false, zf: false, sf: false, of: false, df: false };
 }
 
+function emptyXmm(): [bigint, bigint][] {
+  return Array.from({ length: XMM_COUNT }, () => [0n, 0n] as [bigint, bigint]);
+}
+
+function cloneXmm(arr: [bigint, bigint][]): [bigint, bigint][] {
+  return arr.map(([lo, hi]) => [lo, hi]);
+}
+
+function xmmIndex(reg?: string): number {
+  const m = (reg ?? '').toLowerCase().match(/^[xy]mm(\d+)$/);
+  if (!m) return -1;
+  const idx = parseInt(m[1], 10);
+  return idx >= 0 && idx < XMM_COUNT ? idx : -1;
+}
+
+function isYmmReg(reg?: string): boolean {
+  return /^ymm(\d+)$/i.test(reg ?? '');
+}
+
+interface HistoryFrame {
+  beforeRegs: Record<RegisterName, bigint>;
+  beforePrevRegs: Record<RegisterName, bigint>;
+  beforeXmm: [bigint, bigint][];
+  beforePrevXmm: [bigint, bigint][];
+  beforeFlags: CPUFlags;
+  beforePrevFlags: CPUFlags;
+  beforeStatus: RunStatus;
+  beforeExitCode: number | null;
+  beforeStdout: string;
+  beforeSyscalls: number;
+  beforeInstructions: number;
+  afterRegs: Record<RegisterName, bigint>;
+  afterPrevRegs: Record<RegisterName, bigint>;
+  afterXmm: [bigint, bigint][];
+  afterPrevXmm: [bigint, bigint][];
+  afterFlags: CPUFlags;
+  afterPrevFlags: CPUFlags;
+  afterStatus: RunStatus;
+  afterExitCode: number | null;
+  afterStdout: string;
+  afterSyscalls: number;
+  afterInstructions: number;
+  executedMnemonic: string;
+  pushedCall: CallFrame | null;
+  poppedCall: CallFrame | null;
+  memDeltas: { addr: bigint; oldVal: number; newVal: number }[];
+}
+
 export class X64Emulator {
   private regs: Record<RegisterName, bigint> = emptyRegs();
   private prevRegs: Record<RegisterName, bigint> = emptyRegs();
+  private xmm: [bigint, bigint][] = emptyXmm();
+  private prevXmm: [bigint, bigint][] = emptyXmm();
+  private ymmHi: [bigint, bigint][] = emptyXmm();
   private flags: CPUFlags = emptyFlags();
   private prevFlags: CPUFlags = emptyFlags();
   private program: CompiledProgram | null = null;
@@ -112,40 +169,48 @@ export class X64Emulator {
   private stackBase = 0x7fffffffe000n;
   private stackMemory: Uint8Array;
   private heapBreak = 0x404000n;
+  private mmapCursor = 0x420000n;
 
   private status: RunStatus = 'idle';
   private exitCode: number | null = null;
   private lastError: string | null = null;
+  private lastBreakpointNote: string | null = null;
+  private lastWatchpointHit: string | null = null;
   private instructionsExecuted = 0;
   private syscallsExecuted = 0;
   private stdout = '';
   private stdinBuffer = '';
   private lowRamMode = true;
 
-  // Sparse live memory heatmap & execution profiler (bounded to stay low-RAM)
+  // Sparse live memory heatmap, coverage & branch profiler (bounded to stay low-RAM)
   private heatMap = new Map<string, MemoryHeatEntry>();
   private readonly maxHeatEntries = 2048;
   private trackingHeat = false;
   private callStack: CallFrame[] = [];
   private opcodeCounts = new Map<string, number>();
+  private coveredLines = new Set<number>();
+  private branchStats = new Map<string, BranchStat>();
 
-  // Compact delta undo buffer (stores only changed bytes, capped at 128 frames for minimal RAM)
-  private history: {
-    regs: Record<RegisterName, bigint>;
-    prevRegs: Record<RegisterName, bigint>;
-    flags: CPUFlags;
-    prevFlags: CPUFlags;
-    status: RunStatus;
-    exitCode: number | null;
-    stdoutLen: number;
-    syscallsExecuted: number;
-    instructionsExecuted: number;
-    executedMnemonic: string;
-    pushedCall: boolean;
-    poppedCall: CallFrame | null;
-    memDeltas: { addr: bigint; oldVal: number }[];
-  }[] = [];
-  private activeDeltas: { addr: bigint; oldVal: number }[] | null = null;
+  // Memory read/write watchpoints (data breakpoints)
+  private watchpoints: { id: string; addr: bigint; size: number; mode: 'r' | 'w' | 'rw'; expr: string }[] = [];
+  private rawWatchpoints: MemoryWatchpoint[] = [];
+  private pendingWatchpointHit: string | null = null;
+
+  // In-memory Virtual Filesystem (VFS) for offline open/read/write/lseek/close
+  private vfsFiles = new Map<string, Uint8Array>();
+  private openFds = new Map<number, { path: string; offset: number }>();
+  private nextFd = 3;
+
+  // Live byte patching undo stack
+  private patchHistory: { addr: bigint; oldByte: number; newByte: number }[] = [];
+
+  // Optional memory snapshot for byte-level diffing
+  private memSnapshot: { baseAddr: bigint; data: Uint8Array } | null = null;
+
+  // Bidirectional compact delta undo/redo timeline (capped at 128 frames for minimal RAM)
+  private history: HistoryFrame[] = [];
+  private historyCursor = 0; // 0 = start of buffer, history.length = live tip
+  private activeDeltas: { addr: bigint; oldVal: number; newVal: number }[] | null = null;
   private maxHistory = 128;
 
   constructor(lowRamMode = true) {
@@ -177,20 +242,35 @@ export class X64Emulator {
     this.memory.fill(0);
     this.stackMemory.fill(0);
     this.regs = emptyRegs();
+    this.xmm = emptyXmm();
+    this.prevXmm = emptyXmm();
+    this.ymmHi = emptyXmm();
     this.flags = emptyFlags();
     this.addrToIndex.clear();
     this.stdout = '';
     this.stdinBuffer = stdinStr;
     this.exitCode = null;
     this.lastError = null;
+    this.lastBreakpointNote = null;
+    this.lastWatchpointHit = null;
+    this.pendingWatchpointHit = null;
     this.instructionsExecuted = 0;
     this.syscallsExecuted = 0;
     this.history = [];
+    this.historyCursor = 0;
     this.activeDeltas = null;
     this.heatMap.clear();
     this.callStack = [];
     this.opcodeCounts.clear();
+    this.coveredLines.clear();
+    this.branchStats.clear();
+    this.openFds.clear();
+    this.nextFd = 3;
+    this.heapBreak = 0x404000n;
+    this.mmapCursor = 0x420000n;
     this.trackingHeat = false;
+    this.memSnapshot = null;
+    this.patchHistory = [];
 
     // Load .text & .data into virtual arena
     this.writeBytes(program.textBase, program.textBytes);
@@ -243,6 +323,104 @@ export class X64Emulator {
     this.prevRegs = { ...this.regs };
     this.prevFlags = { ...this.flags };
     this.status = program.ok && program.instructions.length > 0 ? 'ready' : 'error';
+    this.resolveWatchpoints();
+  }
+
+  public setVfsFiles(files: VfsFile[]): void {
+    this.vfsFiles.clear();
+    const enc = new TextEncoder();
+    for (const f of files) {
+      if (f.path.trim()) {
+        this.vfsFiles.set(this.normalizeVfsPath(f.path), enc.encode(f.content));
+      }
+    }
+  }
+
+  public getVfsFiles(): VfsFile[] {
+    const dec = new TextDecoder();
+    const out: VfsFile[] = [];
+    this.vfsFiles.forEach((bytes, path) => {
+      out.push({ path, content: dec.decode(bytes) });
+    });
+    return out;
+  }
+
+  private normalizeVfsPath(p: string): string {
+    const clean = p.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+    return clean.startsWith('/') ? clean : '/' + clean;
+  }
+
+  private readCString(addr: bigint, maxLen = 256): string {
+    const bytes: number[] = [];
+    for (let i = 0; i < maxLen; i++) {
+      const loc = this.translateAddr(addr + BigInt(i));
+      const b = loc ? loc.buf[loc.offset] : 0;
+      if (b === 0) break;
+      bytes.push(b);
+    }
+    return new TextDecoder().decode(new Uint8Array(bytes));
+  }
+
+  public setWatchpoints(wps: MemoryWatchpoint[]): void {
+    this.rawWatchpoints = wps;
+    this.resolveWatchpoints();
+  }
+
+  private resolveWatchpoints(): void {
+    this.watchpoints = [];
+    for (const wp of this.rawWatchpoints) {
+      if (!wp.enabled || !wp.addrExpr.trim()) continue;
+      const res = evalDebugExpr(wp.addrExpr, {
+        regs: this.regs,
+        flags: this.flags,
+        symbols: this.program?.symbols,
+        readBytes: (addr, count) => this.readBytes(addr, count),
+      });
+      if (res.ok) {
+        this.watchpoints.push({
+          id: wp.id,
+          addr: BigInt.asUintN(64, res.value),
+          size: Math.max(1, wp.size),
+          mode: wp.mode,
+          expr: wp.addrExpr,
+        });
+      }
+    }
+  }
+
+  private checkWatchpoint(addr: bigint, kind: 'r' | 'w'): void {
+    if (!this.trackingHeat || this.watchpoints.length === 0 || this.pendingWatchpointHit) return;
+    for (const wp of this.watchpoints) {
+      if (wp.mode !== 'rw' && wp.mode !== kind) continue;
+      if (addr >= wp.addr && addr < wp.addr + BigInt(wp.size)) {
+        const line = this.getCurrentLine();
+        this.pendingWatchpointHit = `Watchpoint (${kind === 'r' ? 'READ' : 'WRITE'}) hit at ${formatHex64(addr, 6)} [${wp.expr}] on line ${line ?? '?'}`;
+        return;
+      }
+    }
+  }
+
+  public patchByte(addr: bigint, value: number): boolean {
+    const loc = this.translateAddr(addr);
+    if (!loc) return false;
+    const next = value & 0xff;
+    this.patchHistory.push({ addr, oldByte: loc.buf[loc.offset], newByte: next });
+    loc.buf[loc.offset] = next;
+    return true;
+  }
+
+  public undoLastPatch(): boolean {
+    const last = this.patchHistory.pop();
+    if (!last) return false;
+    const loc = this.translateAddr(last.addr);
+    if (loc) loc.buf[loc.offset] = last.oldByte;
+    return true;
+  }
+
+  public clearPatches(): void {
+    while (this.undoLastPatch()) {
+      // revert all
+    }
   }
 
   public appendStdin(text: string): void {
@@ -280,6 +458,7 @@ export class X64Emulator {
     if (kind === 'r') entry.reads++;
     else entry.writes++;
     entry.lastStep = this.instructionsExecuted;
+    this.checkWatchpoint(addr, kind);
   }
 
   public getHeat(addr: bigint): MemoryHeatEntry | undefined {
@@ -288,6 +467,28 @@ export class X64Emulator {
 
   public resetHeatmap(): void {
     this.heatMap.clear();
+  }
+
+  public saveMemorySnapshot(baseAddr: bigint, size = 256): void {
+    const aligned = baseAddr & ~0xfn;
+    const data = this.readBytes(aligned, size);
+    this.memSnapshot = { baseAddr: aligned, data };
+  }
+
+  public clearMemorySnapshot(): void {
+    this.memSnapshot = null;
+  }
+
+  public getMemorySnapshotInfo(): { baseAddr: bigint; size: number } | null {
+    if (!this.memSnapshot) return null;
+    return { baseAddr: this.memSnapshot.baseAddr, size: this.memSnapshot.data.length };
+  }
+
+  public getSnapshotByte(addr: bigint): number | undefined {
+    if (!this.memSnapshot) return undefined;
+    const diff = Number(addr - this.memSnapshot.baseAddr);
+    if (diff < 0 || diff >= this.memSnapshot.data.length) return undefined;
+    return this.memSnapshot.data[diff];
   }
 
   public readBytes(addr: bigint, count: number): Uint8Array {
@@ -304,7 +505,9 @@ export class X64Emulator {
       const target = addr + BigInt(i);
       const loc = this.translateAddr(target);
       if (loc) {
-        if (this.activeDeltas) this.activeDeltas.push({ addr: target, oldVal: loc.buf[loc.offset] });
+        if (this.activeDeltas) {
+          this.activeDeltas.push({ addr: target, oldVal: loc.buf[loc.offset], newVal: bytes[i] });
+        }
         loc.buf[loc.offset] = bytes[i];
         this.recordHeat(target, 'w');
       }
@@ -330,13 +533,75 @@ export class X64Emulator {
     for (let i = 0; i < n; i++) {
       const target = addr + BigInt(i);
       const loc = this.translateAddr(target);
+      const nextByte = Number(v & 0xffn);
       if (loc) {
-        if (this.activeDeltas) this.activeDeltas.push({ addr: target, oldVal: loc.buf[loc.offset] });
-        loc.buf[loc.offset] = Number(v & 0xffn);
+        if (this.activeDeltas) {
+          this.activeDeltas.push({ addr: target, oldVal: loc.buf[loc.offset], newVal: nextByte });
+        }
+        loc.buf[loc.offset] = nextByte;
         this.recordHeat(target, 'w');
       }
       v >>= 8n;
     }
+  }
+
+  private readXmmOperand(op: Operand): [bigint, bigint] {
+    if (op.kind === 'reg') {
+      const idx = xmmIndex(op.reg);
+      if (idx >= 0) return [this.xmm[idx][0], this.xmm[idx][1]];
+      return [this.readOp(op, 64), 0n];
+    }
+    if (op.kind === 'mem') {
+      const addr = this.evalMemAddr(op);
+      return [this.readMem(addr, 64), this.readMem(addr + 8n, 64)];
+    }
+    return [this.readOp(op, 64), 0n];
+  }
+
+  private writeXmmOperand(op: Operand, lo: bigint, hi: bigint): void {
+    if (op.kind === 'reg') {
+      const idx = xmmIndex(op.reg);
+      if (idx >= 0) this.xmm[idx] = [lo & MASK_64, hi & MASK_64];
+      else this.setReg(op.reg ?? '', lo);
+    } else if (op.kind === 'mem') {
+      const addr = this.evalMemAddr(op);
+      this.writeMem(addr, lo, 64);
+      this.writeMem(addr + 8n, hi, 64);
+    }
+  }
+
+  private packedF32Op(
+    a: [bigint, bigint],
+    b: [bigint, bigint],
+    fn: (x: number, y: number) => number,
+  ): [bigint, bigint] {
+    const ab = new ArrayBuffer(16);
+    const bb = new ArrayBuffer(16);
+    const rb = new ArrayBuffer(16);
+    const av = new DataView(ab);
+    const bv = new DataView(bb);
+    const rv = new DataView(rb);
+    av.setBigUint64(0, a[0], true);
+    av.setBigUint64(8, a[1], true);
+    bv.setBigUint64(0, b[0], true);
+    bv.setBigUint64(8, b[1], true);
+    for (let i = 0; i < 4; i++) {
+      rv.setFloat32(i * 4, fn(av.getFloat32(i * 4, true), bv.getFloat32(i * 4, true)), true);
+    }
+    return [rv.getBigUint64(0, true), rv.getBigUint64(8, true)];
+  }
+
+  private scalarF64Op(
+    aLo: bigint,
+    bLo: bigint,
+    fn: (x: number, y: number) => number,
+  ): bigint {
+    const buf = new ArrayBuffer(16);
+    const dv = new DataView(buf);
+    dv.setBigUint64(0, aLo, true);
+    dv.setBigUint64(8, bLo, true);
+    dv.setFloat64(0, fn(dv.getFloat64(0, true), dv.getFloat64(8, true)), true);
+    return dv.getBigUint64(0, true);
   }
 
   public setRegisterValue(reg: RegisterName, val: bigint): void {
@@ -379,7 +644,7 @@ export class X64Emulator {
   }
 
   private operandSize(op: Operand, fallback: 8 | 16 | 32 | 64 = 64): 8 | 16 | 32 | 64 {
-    if (op.size) return op.size;
+    if (op.size && op.size !== 128 && op.size !== 256) return op.size;
     if (op.kind === 'reg' && op.reg) return resolveRegAlias(op.reg)?.size ?? fallback;
     return fallback;
   }
@@ -531,7 +796,22 @@ export class X64Emulator {
     switch (num) {
       case 0: {
         // sys_read(fd=rdi, buf=rsi, count=rdx)
-        const count = Number(this.regs.rdx);
+        const fd = Number(this.regs.rdi);
+        const count = Math.min(Number(this.regs.rdx), 65536);
+        if (fd >= 3) {
+          const handle = this.openFds.get(fd);
+          if (!handle) {
+            this.regs.rax = BigInt.asUintN(64, -9n); // EBADF
+            break;
+          }
+          const data = this.vfsFiles.get(handle.path) ?? new Uint8Array(0);
+          const end = Math.min(data.length, handle.offset + count);
+          const slice = data.slice(handle.offset, end);
+          handle.offset = end;
+          this.writeBytes(this.regs.rsi, slice);
+          this.regs.rax = BigInt(slice.length);
+          break;
+        }
         if (this.stdinBuffer.length === 0) {
           this.status = 'waiting_input';
           return;
@@ -549,17 +829,97 @@ export class X64Emulator {
         const count = Math.min(Number(this.regs.rdx), 65536);
         const bytes = this.readBytes(this.regs.rsi, count);
         for (let i = 0; i < Math.min(count, 256); i++) this.recordHeat(this.regs.rsi + BigInt(i), 'r');
-        const text = new TextDecoder().decode(bytes);
         if (fd === 1 || fd === 2) {
-          this.stdout += text;
+          this.stdout += new TextDecoder().decode(bytes);
+          this.regs.rax = BigInt(count);
+        } else if (fd >= 3) {
+          const handle = this.openFds.get(fd);
+          if (!handle) {
+            this.regs.rax = BigInt.asUintN(64, -9n); // EBADF
+            break;
+          }
+          const prev = this.vfsFiles.get(handle.path) ?? new Uint8Array(0);
+          const nextLen = Math.max(prev.length, handle.offset + bytes.length);
+          const merged = new Uint8Array(nextLen);
+          merged.set(prev, 0);
+          merged.set(bytes, handle.offset);
+          this.vfsFiles.set(handle.path, merged);
+          handle.offset += bytes.length;
+          this.regs.rax = BigInt(bytes.length);
+        } else {
+          this.regs.rax = BigInt(count);
         }
-        this.regs.rax = BigInt(count);
+        break;
+      }
+      case 2:
+      case 257: {
+        // sys_open(pathname=rdi, flags=rsi) / sys_openat(dirfd=rdi, pathname=rsi, flags=rdx)
+        const pathPtr = num === 257 ? this.regs.rsi : this.regs.rdi;
+        const flags = Number(num === 257 ? this.regs.rdx : this.regs.rsi);
+        const path = this.normalizeVfsPath(this.readCString(pathPtr));
+        const O_CREAT = 0x40;
+        const O_TRUNC = 0x200;
+        if (!this.vfsFiles.has(path)) {
+          if ((flags & O_CREAT) !== 0) {
+            this.vfsFiles.set(path, new Uint8Array(0));
+          } else {
+            this.regs.rax = BigInt.asUintN(64, -2n); // ENOENT
+            break;
+          }
+        } else if ((flags & O_TRUNC) !== 0) {
+          this.vfsFiles.set(path, new Uint8Array(0));
+        }
+        const fd = this.nextFd++;
+        this.openFds.set(fd, { path, offset: 0 });
+        this.regs.rax = BigInt(fd);
+        break;
+      }
+      case 3: {
+        // sys_close(fd=rdi)
+        const fd = Number(this.regs.rdi);
+        if (this.openFds.delete(fd) || fd <= 2) this.regs.rax = 0n;
+        else this.regs.rax = BigInt.asUintN(64, -9n);
+        break;
+      }
+      case 8: {
+        // sys_lseek(fd=rdi, offset=rsi, whence=rdx)
+        const fd = Number(this.regs.rdi);
+        const off = Number(BigInt.asIntN(64, this.regs.rsi));
+        const whence = Number(this.regs.rdx);
+        const handle = this.openFds.get(fd);
+        if (!handle) {
+          this.regs.rax = BigInt.asUintN(64, -9n);
+          break;
+        }
+        const dataLen = this.vfsFiles.get(handle.path)?.length ?? 0;
+        const nextOff = whence === 0 ? off : whence === 1 ? handle.offset + off : dataLen + off;
+        handle.offset = Math.max(0, nextOff);
+        this.regs.rax = BigInt(handle.offset);
+        break;
+      }
+      case 9: {
+        // sys_mmap(addr=rdi, length=rsi, ...) — simple page-aligned arena allocator
+        const rawLen = Math.max(4096, Number(this.regs.rsi));
+        const alignedLen = (rawLen + 0xfff) & ~0xfff;
+        const limit = this.memBase + BigInt(this.memory.byteLength);
+        if (this.mmapCursor + BigInt(alignedLen) > limit) {
+          this.regs.rax = BigInt.asUintN(64, -12n); // ENOMEM
+          break;
+        }
+        const base = this.mmapCursor;
+        this.mmapCursor += BigInt(alignedLen);
+        this.regs.rax = base;
+        break;
+      }
+      case 11: {
+        // sys_munmap
+        this.regs.rax = 0n;
         break;
       }
       case 12: {
         // sys_brk
         const req = this.regs.rdi;
-        if (req >= this.heapBreak && req < this.memBase + BigInt(this.memory.byteLength)) {
+        if (req >= 0x404000n && req < this.mmapCursor) {
           this.heapBreak = req;
         }
         this.regs.rax = this.heapBreak;
@@ -605,25 +965,35 @@ export class X64Emulator {
 
     const instr = this.program.instructions[idx];
     const m = instr.mnemonic.toLowerCase();
-    const frame = {
-      regs: { ...this.regs },
-      prevRegs: { ...this.prevRegs },
-      flags: { ...this.flags },
-      prevFlags: { ...this.prevFlags },
-      status: this.status,
-      exitCode: this.exitCode,
-      stdoutLen: this.stdout.length,
-      syscallsExecuted: this.syscallsExecuted,
-      instructionsExecuted: this.instructionsExecuted,
-      executedMnemonic: m,
-      pushedCall: false,
-      poppedCall: null as CallFrame | null,
-      memDeltas: [] as { addr: bigint; oldVal: number }[],
-    };
-    this.activeDeltas = frame.memDeltas;
+
+    // Truncate redo tail if executing a new step from an earlier scrubbed frame
+    if (this.historyCursor < this.history.length) {
+      this.history.length = this.historyCursor;
+    }
+
+    const beforeRegs = { ...this.regs };
+    const beforePrevRegs = { ...this.prevRegs };
+    const beforeXmm = cloneXmm(this.xmm);
+    const beforePrevXmm = cloneXmm(this.prevXmm);
+    const beforeFlags = { ...this.flags };
+    const beforePrevFlags = { ...this.prevFlags };
+    const beforeStatus = this.status;
+    const beforeExitCode = this.exitCode;
+    const beforeStdout = this.stdout;
+    const beforeSyscalls = this.syscallsExecuted;
+    const beforeInstructions = this.instructionsExecuted;
+    const memDeltas: { addr: bigint; oldVal: number; newVal: number }[] = [];
+    let pushedCall: CallFrame | null = null;
+    let poppedCall: CallFrame | null = null;
+
+    this.activeDeltas = memDeltas;
     this.trackingHeat = true;
+    this.lastBreakpointNote = null;
+    this.pendingWatchpointHit = null;
+    this.lastWatchpointHit = null;
 
     this.prevRegs = { ...this.regs };
+    this.prevXmm = cloneXmm(this.xmm);
     this.prevFlags = { ...this.flags };
 
     const nextAddr =
@@ -632,7 +1002,8 @@ export class X64Emulator {
         : instr.address + BigInt(instr.bytes.length);
 
     let branched = false;
-    const [d, s] = instr.operands;
+    const [d, s, t] = instr.operands;
+    const rep = instr.repPrefix;
 
     try {
       switch (m) {
@@ -644,7 +1015,10 @@ export class X64Emulator {
           break;
         case 'mov':
         case 'movabs': {
-          const sz = d.kind === 'reg' ? this.operandSize(d) : this.operandSize(s, d.size ?? 64);
+          const sz =
+            d.kind === 'reg'
+              ? this.operandSize(d)
+              : this.operandSize(s, d.size && d.size !== 128 && d.size !== 256 ? d.size : 64);
           this.writeOp(d, this.readOp(s, sz), sz);
           break;
         }
@@ -715,7 +1089,12 @@ export class X64Emulator {
           break;
         }
         case 'cmp': {
-          const sz = d.kind === 'reg' ? this.operandSize(d) : d.size ?? this.operandSize(s, 64);
+          const sz =
+            d.kind === 'reg'
+              ? this.operandSize(d)
+              : d.size && d.size !== 128 && d.size !== 256
+                ? d.size
+                : this.operandSize(s, 64);
           this.setSubFlags(this.readOp(d, sz), this.readOp(s, sz), sz);
           break;
         }
@@ -868,13 +1247,14 @@ export class X64Emulator {
           this.regs.rsp = (this.regs.rsp - 8n) & MASK_64;
           this.writeMem(this.regs.rsp, nextAddr, 64);
           if (this.callStack.length < 128) {
-            this.callStack.push({
+            const cf: CallFrame = {
               returnAddr: nextAddr,
               targetAddr: target,
               callerLine: instr.sourceLine,
               spAtCall,
-            });
-            frame.pushedCall = true;
+            };
+            this.callStack.push(cf);
+            pushedCall = cf;
           }
           this.regs.rip = target;
           branched = true;
@@ -884,7 +1264,7 @@ export class X64Emulator {
           const retAddr = this.readMem(this.regs.rsp, 64);
           this.regs.rsp = (this.regs.rsp + 8n) & MASK_64;
           if (this.callStack.length > 0) {
-            frame.poppedCall = this.callStack.pop() ?? null;
+            poppedCall = this.callStack.pop() ?? null;
           }
           this.regs.rip = retAddr;
           branched = true;
@@ -904,6 +1284,430 @@ export class X64Emulator {
           }
           break;
         }
+        case 'cld':
+          this.flags.df = false;
+          break;
+        case 'std':
+          this.flags.df = true;
+          break;
+        case 'movsb':
+        case 'movsw':
+        case 'movsq': {
+          const unit: 8 | 16 | 64 = m === 'movsb' ? 8 : m === 'movsw' ? 16 : 64;
+          const stepBytes = BigInt(unit / 8) * (this.flags.df ? -1n : 1n);
+          const count = rep ? Math.min(Number(this.regs.rcx), 65536) : 1;
+          for (let i = 0; i < count; i++) {
+            const v = this.readMem(this.regs.rsi, unit);
+            this.writeMem(this.regs.rdi, v, unit);
+            this.regs.rsi = (this.regs.rsi + stepBytes) & MASK_64;
+            this.regs.rdi = (this.regs.rdi + stepBytes) & MASK_64;
+            if (rep) this.regs.rcx = (this.regs.rcx - 1n) & MASK_64;
+          }
+          break;
+        }
+        case 'stosb':
+        case 'stosw':
+        case 'stosd':
+        case 'stosq': {
+          const unit: 8 | 16 | 32 | 64 =
+            m === 'stosb' ? 8 : m === 'stosw' ? 16 : m === 'stosd' ? 32 : 64;
+          const stepBytes = BigInt(unit / 8) * (this.flags.df ? -1n : 1n);
+          const count = rep ? Math.min(Number(this.regs.rcx), 65536) : 1;
+          const fillVal = this.regs.rax & maskFor(unit);
+          for (let i = 0; i < count; i++) {
+            this.writeMem(this.regs.rdi, fillVal, unit);
+            this.regs.rdi = (this.regs.rdi + stepBytes) & MASK_64;
+            if (rep) this.regs.rcx = (this.regs.rcx - 1n) & MASK_64;
+          }
+          break;
+        }
+        case 'cmpsb': {
+          const stepBytes = this.flags.df ? -1n : 1n;
+          const count = rep ? Math.min(Number(this.regs.rcx), 65536) : 1;
+          for (let i = 0; i < count; i++) {
+            const a = this.readMem(this.regs.rsi, 8);
+            const b = this.readMem(this.regs.rdi, 8);
+            this.setSubFlags(a, b, 8);
+            this.regs.rsi = (this.regs.rsi + stepBytes) & MASK_64;
+            this.regs.rdi = (this.regs.rdi + stepBytes) & MASK_64;
+            if (rep) {
+              this.regs.rcx = (this.regs.rcx - 1n) & MASK_64;
+              if ((rep === 'repe' || rep === 'repz') && !this.flags.zf) break;
+              if ((rep === 'repne' || rep === 'repnz') && this.flags.zf) break;
+            }
+          }
+          break;
+        }
+        case 'scasb': {
+          const stepBytes = this.flags.df ? -1n : 1n;
+          const count = rep ? Math.min(Number(this.regs.rcx), 65536) : 1;
+          const al = this.regs.rax & 0xffn;
+          for (let i = 0; i < count; i++) {
+            const b = this.readMem(this.regs.rdi, 8);
+            this.setSubFlags(al, b, 8);
+            this.regs.rdi = (this.regs.rdi + stepBytes) & MASK_64;
+            if (rep) {
+              this.regs.rcx = (this.regs.rcx - 1n) & MASK_64;
+              if ((rep === 'repe' || rep === 'repz') && !this.flags.zf) break;
+              if ((rep === 'repne' || rep === 'repnz') && this.flags.zf) break;
+            }
+          }
+          break;
+        }
+        case 'bswap': {
+          const sz = this.operandSize(d, 32);
+          const v = this.readOp(d, sz);
+          const byteCount = sz === 64 ? 8 : 4;
+          let swapped = 0n;
+          for (let i = 0; i < byteCount; i++) {
+            swapped = (swapped << 8n) | ((v >> BigInt(i * 8)) & 0xffn);
+          }
+          this.writeOp(d, swapped, sz);
+          break;
+        }
+        case 'popcnt': {
+          const sz = this.operandSize(d, 64);
+          let v = this.readOp(s, sz);
+          let ones = 0n;
+          while (v > 0n) {
+            ones += v & 1n;
+            v >>= 1n;
+          }
+          this.flags.zf = ones === 0n;
+          this.flags.cf = false;
+          this.flags.of = false;
+          this.flags.sf = false;
+          this.flags.pf = false;
+          this.flags.af = false;
+          this.writeOp(d, ones, sz);
+          break;
+        }
+        case 'cmpxchg': {
+          const sz = this.operandSize(d, 64);
+          const acc = this.regs.rax & maskFor(sz);
+          const dstVal = this.readOp(d, sz);
+          this.setSubFlags(acc, dstVal, sz);
+          if (acc === dstVal) {
+            this.writeOp(d, this.readOp(s, sz), sz);
+          } else {
+            this.setReg(sz === 8 ? 'al' : sz === 16 ? 'ax' : sz === 32 ? 'eax' : 'rax', dstVal);
+          }
+          break;
+        }
+        case 'movaps':
+        case 'movups':
+        case 'movdqa':
+        case 'movdqu': {
+          const [lo, hi] = this.readXmmOperand(s);
+          this.writeXmmOperand(d, lo, hi);
+          break;
+        }
+        case 'movq': {
+          if (d?.kind === 'reg' && xmmIndex(d.reg) >= 0) {
+            const val = s.kind === 'mem' ? this.readMem(this.evalMemAddr(s), 64) : this.readXmmOperand(s)[0];
+            this.writeXmmOperand(d, val, 0n);
+          } else if (s?.kind === 'reg' && xmmIndex(s.reg) >= 0) {
+            const [lo] = this.readXmmOperand(s);
+            this.writeOp(d, lo, 64);
+          } else {
+            this.writeOp(d, this.readOp(s, 64), 64);
+          }
+          break;
+        }
+        case 'addps':
+        case 'subps':
+        case 'mulps':
+        case 'divps': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          const opFn =
+            m === 'addps'
+              ? (x: number, y: number) => x + y
+              : m === 'subps'
+                ? (x: number, y: number) => x - y
+                : m === 'mulps'
+                  ? (x: number, y: number) => x * y
+                  : (x: number, y: number) => x / y;
+          const [lo, hi] = this.packedF32Op(a, b, opFn);
+          this.writeXmmOperand(d, lo, hi);
+          break;
+        }
+        case 'movsd': {
+          if (!d && !s) {
+            // 0-operand string op: MOVSD (32-bit dword)
+            const stepBytes = 4n * (this.flags.df ? -1n : 1n);
+            const count = rep ? Math.min(Number(this.regs.rcx), 65536) : 1;
+            for (let i = 0; i < count; i++) {
+              const v = this.readMem(this.regs.rsi, 32);
+              this.writeMem(this.regs.rdi, v, 32);
+              this.regs.rsi = (this.regs.rsi + stepBytes) & MASK_64;
+              this.regs.rdi = (this.regs.rdi + stepBytes) & MASK_64;
+              if (rep) this.regs.rcx = (this.regs.rcx - 1n) & MASK_64;
+            }
+          } else if (d.kind === 'reg' && xmmIndex(d.reg) >= 0) {
+            const [lo] = this.readXmmOperand(s);
+            const prevHi = s.kind === 'mem' ? 0n : this.xmm[xmmIndex(d.reg)][1];
+            this.writeXmmOperand(d, lo, prevHi);
+          } else if (s.kind === 'reg' && xmmIndex(s.reg) >= 0) {
+            const [lo] = this.readXmmOperand(s);
+            this.writeOp(d, lo, 64);
+          }
+          break;
+        }
+        case 'addsd':
+        case 'subsd':
+        case 'mulsd':
+        case 'divsd': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          const opFn =
+            m === 'addsd'
+              ? (x: number, y: number) => x + y
+              : m === 'subsd'
+                ? (x: number, y: number) => x - y
+                : m === 'mulsd'
+                  ? (x: number, y: number) => x * y
+                  : (x: number, y: number) => x / y;
+          this.writeXmmOperand(d, this.scalarF64Op(a[0], b[0], opFn), a[1]);
+          break;
+        }
+        case 'pxor':
+        case 'xorps': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          this.writeXmmOperand(d, a[0] ^ b[0], a[1] ^ b[1]);
+          break;
+        }
+        case 'por': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          this.writeXmmOperand(d, a[0] | b[0], a[1] | b[1]);
+          break;
+        }
+        case 'pand': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          this.writeXmmOperand(d, a[0] & b[0], a[1] & b[1]);
+          break;
+        }
+        case 'movss': {
+          if (d.kind === 'reg' && xmmIndex(d.reg) >= 0) {
+            const idxD = xmmIndex(d.reg);
+            const srcLo = s.kind === 'mem' ? this.readMem(this.evalMemAddr(s), 32) : this.readXmmOperand(s)[0] & MASK_32;
+            const prevLo = this.xmm[idxD][0];
+            this.xmm[idxD] = [s.kind === 'mem' ? srcLo : (prevLo & ~MASK_32) | srcLo, s.kind === 'mem' ? 0n : this.xmm[idxD][1]];
+          } else {
+            this.writeOp(d, this.readXmmOperand(s)[0] & MASK_32, 32);
+          }
+          break;
+        }
+        case 'addss':
+        case 'subss':
+        case 'mulss':
+        case 'divss': {
+          const idxD = xmmIndex(d.reg);
+          if (idxD >= 0) {
+            const a = this.readXmmOperand(d);
+            const b = s.kind === 'mem' ? [this.readMem(this.evalMemAddr(s), 32), 0n] as [bigint, bigint] : this.readXmmOperand(s);
+            const buf = new ArrayBuffer(16);
+            const dv = new DataView(buf);
+            dv.setBigUint64(0, a[0], true);
+            dv.setBigUint64(8, b[0], true);
+            const x = dv.getFloat32(0, true);
+            const y = dv.getFloat32(8, true);
+            const r = m === 'addss' ? x + y : m === 'subss' ? x - y : m === 'mulss' ? x * y : x / y;
+            dv.setFloat32(0, r, true);
+            this.xmm[idxD] = [dv.getBigUint64(0, true), a[1]];
+          }
+          break;
+        }
+        case 'comiss':
+        case 'ucomiss': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          const buf = new ArrayBuffer(16);
+          const dv = new DataView(buf);
+          dv.setBigUint64(0, a[0], true);
+          dv.setBigUint64(8, b[0], true);
+          const x = dv.getFloat32(0, true);
+          const y = dv.getFloat32(8, true);
+          this.flags.of = false; this.flags.af = false; this.flags.sf = false;
+          if (Number.isNaN(x) || Number.isNaN(y)) { this.flags.zf = true; this.flags.pf = true; this.flags.cf = true; }
+          else if (x > y) { this.flags.zf = false; this.flags.pf = false; this.flags.cf = false; }
+          else if (x < y) { this.flags.zf = false; this.flags.pf = false; this.flags.cf = true; }
+          else { this.flags.zf = true; this.flags.pf = false; this.flags.cf = false; }
+          break;
+        }
+        case 'comisd':
+        case 'ucomisd': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          const buf = new ArrayBuffer(16);
+          const dv = new DataView(buf);
+          dv.setBigUint64(0, a[0], true);
+          dv.setBigUint64(8, b[0], true);
+          const x = dv.getFloat64(0, true);
+          const y = dv.getFloat64(8, true);
+          this.flags.of = false; this.flags.af = false; this.flags.sf = false;
+          if (Number.isNaN(x) || Number.isNaN(y)) { this.flags.zf = true; this.flags.pf = true; this.flags.cf = true; }
+          else if (x > y) { this.flags.zf = false; this.flags.pf = false; this.flags.cf = false; }
+          else if (x < y) { this.flags.zf = false; this.flags.pf = false; this.flags.cf = true; }
+          else { this.flags.zf = true; this.flags.pf = false; this.flags.cf = false; }
+          break;
+        }
+        case 'cmpps': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          const pred = Number((t?.imm ?? 0n) & 7n);
+          const ab = new ArrayBuffer(16); const bb = new ArrayBuffer(16); const rb = new ArrayBuffer(16);
+          const av = new DataView(ab); const bv = new DataView(bb); const rv = new DataView(rb);
+          av.setBigUint64(0, a[0], true); av.setBigUint64(8, a[1], true);
+          bv.setBigUint64(0, b[0], true); bv.setBigUint64(8, b[1], true);
+          for (let i = 0; i < 4; i++) {
+            const x = av.getFloat32(i * 4, true);
+            const y = bv.getFloat32(i * 4, true);
+            const hit =
+              pred === 0 ? x === y :
+              pred === 1 ? x < y :
+              pred === 2 ? x <= y :
+              pred === 3 ? Number.isNaN(x) || Number.isNaN(y) :
+              pred === 4 ? x !== y :
+              pred === 5 ? !(x < y) :
+              pred === 6 ? !(x <= y) :
+              !Number.isNaN(x) && !Number.isNaN(y);
+            rv.setUint32(i * 4, hit ? 0xffffffff : 0, true);
+          }
+          this.writeXmmOperand(d, rv.getBigUint64(0, true), rv.getBigUint64(8, true));
+          break;
+        }
+        case 'shufps': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          const imm = Number((t?.imm ?? 0n) & 0xffn);
+          const ab = new ArrayBuffer(16); const bb = new ArrayBuffer(16); const rb = new ArrayBuffer(16);
+          const av = new DataView(ab); const bv = new DataView(bb); const rv = new DataView(rb);
+          av.setBigUint64(0, a[0], true); av.setBigUint64(8, a[1], true);
+          bv.setBigUint64(0, b[0], true); bv.setBigUint64(8, b[1], true);
+          rv.setUint32(0, av.getUint32(((imm >> 0) & 3) * 4, true), true);
+          rv.setUint32(4, av.getUint32(((imm >> 2) & 3) * 4, true), true);
+          rv.setUint32(8, bv.getUint32(((imm >> 4) & 3) * 4, true), true);
+          rv.setUint32(12, bv.getUint32(((imm >> 6) & 3) * 4, true), true);
+          this.writeXmmOperand(d, rv.getBigUint64(0, true), rv.getBigUint64(8, true));
+          break;
+        }
+        case 'sqrtps': {
+          const b = this.readXmmOperand(s);
+          const [lo, hi] = this.packedF32Op(b, b, (x) => Math.sqrt(x));
+          this.writeXmmOperand(d, lo, hi);
+          break;
+        }
+        case 'sqrtsd': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          this.writeXmmOperand(d, this.scalarF64Op(b[0], b[0], (x) => Math.sqrt(x)), a[1]);
+          break;
+        }
+        case 'cvtsi2sd': {
+          const idxD = xmmIndex(d.reg);
+          if (idxD >= 0) {
+            const sz = this.operandSize(s, 64);
+            const iv = Number(toSigned(this.readOp(s, sz), sz));
+            const buf = new ArrayBuffer(8);
+            const dv = new DataView(buf);
+            dv.setFloat64(0, iv, true);
+            this.xmm[idxD] = [dv.getBigUint64(0, true), this.xmm[idxD][1]];
+          }
+          break;
+        }
+        case 'cvttsd2si': {
+          const b = this.readXmmOperand(s);
+          const buf = new ArrayBuffer(8);
+          const dv = new DataView(buf);
+          dv.setBigUint64(0, b[0], true);
+          const fv = Math.trunc(dv.getFloat64(0, true));
+          const sz = this.operandSize(d, 64);
+          this.writeOp(d, Number.isFinite(fv) ? BigInt.asUintN(sz, BigInt(fv)) : 0n, sz);
+          break;
+        }
+        case 'vmovaps': {
+          const dIdx = xmmIndex(d.reg);
+          if (s.kind === 'mem') {
+            const addr = this.evalMemAddr(s);
+            const lo0 = this.readMem(addr, 64);
+            const lo1 = this.readMem(addr + 8n, 64);
+            if (dIdx >= 0) {
+              this.xmm[dIdx] = [lo0, lo1];
+              this.ymmHi[dIdx] = isYmmReg(d.reg) ? [this.readMem(addr + 16n, 64), this.readMem(addr + 24n, 64)] : [0n, 0n];
+            }
+          } else if (d.kind === 'mem') {
+            const addr = this.evalMemAddr(d);
+            const sIdx = xmmIndex(s.reg);
+            if (sIdx >= 0) {
+              this.writeMem(addr, this.xmm[sIdx][0], 64);
+              this.writeMem(addr + 8n, this.xmm[sIdx][1], 64);
+              if (isYmmReg(s.reg)) {
+                this.writeMem(addr + 16n, this.ymmHi[sIdx][0], 64);
+                this.writeMem(addr + 24n, this.ymmHi[sIdx][1], 64);
+              }
+            }
+          } else {
+            const sIdx = xmmIndex(s.reg);
+            if (dIdx >= 0 && sIdx >= 0) {
+              this.xmm[dIdx] = [this.xmm[sIdx][0], this.xmm[sIdx][1]];
+              this.ymmHi[dIdx] = isYmmReg(d.reg) ? [this.ymmHi[sIdx][0], this.ymmHi[sIdx][1]] : [0n, 0n];
+            }
+          }
+          break;
+        }
+        case 'vaddps':
+        case 'vsubps':
+        case 'vmulps':
+        case 'vdivps': {
+          const dIdx = xmmIndex(d.reg);
+          const aOp = t ? s : d;
+          const bOp = t ?? s;
+          if (dIdx >= 0 && aOp && bOp) {
+            const aIdx = xmmIndex(aOp.reg);
+            const bIdx = xmmIndex(bOp.reg);
+            const aLo = this.readXmmOperand(aOp);
+            const bLo = this.readXmmOperand(bOp);
+            const opFn =
+              m === 'vaddps' ? (x: number, y: number) => x + y :
+              m === 'vsubps' ? (x: number, y: number) => x - y :
+              m === 'vmulps' ? (x: number, y: number) => x * y :
+              (x: number, y: number) => x / y;
+            this.xmm[dIdx] = this.packedF32Op(aLo, bLo, opFn);
+            if (isYmmReg(d.reg)) {
+              const aHi = aIdx >= 0 ? this.ymmHi[aIdx] : [0n, 0n] as [bigint, bigint];
+              const bHi = bIdx >= 0 ? this.ymmHi[bIdx] : [0n, 0n] as [bigint, bigint];
+              this.ymmHi[dIdx] = this.packedF32Op(aHi, bHi, opFn);
+            } else {
+              this.ymmHi[dIdx] = [0n, 0n];
+            }
+          }
+          break;
+        }
+        case 'vpxor':
+        case 'vxorps': {
+          const dIdx = xmmIndex(d.reg);
+          const aOp = t ? s : d;
+          const bOp = t ?? s;
+          if (dIdx >= 0 && aOp && bOp) {
+            const aIdx = xmmIndex(aOp.reg);
+            const bIdx = xmmIndex(bOp.reg);
+            const aLo = this.readXmmOperand(aOp);
+            const bLo = this.readXmmOperand(bOp);
+            this.xmm[dIdx] = [(aLo[0] ^ bLo[0]) & MASK_64, (aLo[1] ^ bLo[1]) & MASK_64];
+            if (isYmmReg(d.reg)) {
+              const aHi = aIdx >= 0 ? this.ymmHi[aIdx] : [0n, 0n] as [bigint, bigint];
+              const bHi = bIdx >= 0 ? this.ymmHi[bIdx] : [0n, 0n] as [bigint, bigint];
+              this.ymmHi[dIdx] = [(aHi[0] ^ bHi[0]) & MASK_64, (aHi[1] ^ bHi[1]) & MASK_64];
+            } else {
+              this.ymmHi[dIdx] = [0n, 0n];
+            }
+          }
+          break;
+        }
         case 'syscall': {
           this.executeSyscall(false);
           if ((this.status as RunStatus) === 'waiting_input') {
@@ -919,17 +1723,46 @@ export class X64Emulator {
           break;
         }
         default: {
-          if (m.startsWith('j') && this.evalCondition(m.slice(1))) {
-            this.regs.rip = this.readOp(d, 64);
-            branched = true;
-          } else if (m.startsWith('cmov') && this.evalCondition(m.slice(4))) {
-            const sz = this.operandSize(d, 64);
-            this.writeOp(d, this.readOp(s, sz), sz);
-          } else if (m.startsWith('set')) {
+          const validConds = new Set([
+            'e', 'z', 'ne', 'nz', 'l', 'nge', 'le', 'ng', 'g', 'nle', 'ge', 'nl',
+            'b', 'c', 'nae', 'be', 'na', 'a', 'nbe', 'ae', 'nc', 'nb',
+            's', 'ns', 'o', 'no', 'p', 'pe', 'np', 'po',
+          ]);
+          if (m.startsWith('j') && validConds.has(m.slice(1))) {
+            if (this.evalCondition(m.slice(1))) {
+              this.regs.rip = this.readOp(d, 64);
+              branched = true;
+            }
+          } else if (m.startsWith('cmov') && validConds.has(m.slice(4))) {
+            if (this.evalCondition(m.slice(4))) {
+              const sz = this.operandSize(d, 64);
+              this.writeOp(d, this.readOp(s, sz), sz);
+            }
+          } else if (m.startsWith('set') && validConds.has(m.slice(3))) {
             this.writeOp(d, this.evalCondition(m.slice(3)) ? 1n : 0n, 8);
+          } else {
+            throw new Error(`Invalid or unsupported instruction "${m}" on line ${instr.sourceLine}.`);
           }
           break;
         }
+      }
+
+      // Track line coverage & branch statistics
+      this.coveredLines.add(instr.sourceLine);
+      if (m === 'jmp' || m === 'loop' || /^j(?!mp$)[a-z]+$/.test(m)) {
+        const key = instr.address.toString(16);
+        let st = this.branchStats.get(key);
+        if (!st) {
+          const tgt = d?.kind === 'label' && d.label && this.program.symbols.has(d.label)
+            ? this.program.symbols.get(d.label)!
+            : d?.kind === 'imm' && d.imm !== undefined
+              ? d.imm
+              : null;
+          st = { address: instr.address, line: instr.sourceLine, mnemonic: m, target: tgt, taken: 0, notTaken: 0 };
+          this.branchStats.set(key, st);
+        }
+        if (branched) st.taken++;
+        else st.notTaken++;
       }
 
       if (!branched && (this.status as RunStatus) !== 'exited') {
@@ -939,10 +1772,46 @@ export class X64Emulator {
       this.instructionsExecuted++;
       this.opcodeCounts.set(m, (this.opcodeCounts.get(m) ?? 0) + 1);
       if (this.status === 'ready') this.status = 'paused';
+      if (this.pendingWatchpointHit) {
+        this.lastWatchpointHit = this.pendingWatchpointHit;
+        this.pendingWatchpointHit = null;
+      }
       this.activeDeltas = null;
       this.trackingHeat = false;
+
+      const frame: HistoryFrame = {
+        beforeRegs,
+        beforePrevRegs,
+        beforeXmm,
+        beforePrevXmm,
+        beforeFlags,
+        beforePrevFlags,
+        beforeStatus,
+        beforeExitCode,
+        beforeStdout,
+        beforeSyscalls,
+        beforeInstructions,
+        afterRegs: { ...this.regs },
+        afterPrevRegs: { ...this.prevRegs },
+        afterXmm: cloneXmm(this.xmm),
+        afterPrevXmm: cloneXmm(this.prevXmm),
+        afterFlags: { ...this.flags },
+        afterPrevFlags: { ...this.prevFlags },
+        afterStatus: this.status,
+        afterExitCode: this.exitCode,
+        afterStdout: this.stdout,
+        afterSyscalls: this.syscallsExecuted,
+        afterInstructions: this.instructionsExecuted,
+        executedMnemonic: m,
+        pushedCall,
+        poppedCall,
+        memDeltas,
+      };
       this.history.push(frame);
-      if (this.history.length > this.maxHistory) this.history.shift();
+      if (this.history.length > this.maxHistory) {
+        this.history.shift();
+      }
+      this.historyCursor = this.history.length;
       return true;
     } catch (err) {
       this.activeDeltas = null;
@@ -954,38 +1823,102 @@ export class X64Emulator {
   }
 
   public stepBack(): boolean {
-    const frame = this.history.pop();
-    if (!frame) return false;
-    // Revert byte writes in reverse order
+    if (this.historyCursor <= 0) return false;
+    const frame = this.history[this.historyCursor - 1];
+    this.historyCursor--;
+
     for (let i = frame.memDeltas.length - 1; i >= 0; i--) {
       const { addr, oldVal } = frame.memDeltas[i];
       const loc = this.translateAddr(addr);
       if (loc) loc.buf[loc.offset] = oldVal;
     }
-    if (frame.pushedCall && this.callStack.length > 0) {
-      this.callStack.pop();
-    }
-    if (frame.poppedCall) {
-      this.callStack.push(frame.poppedCall);
-    }
+    if (frame.pushedCall && this.callStack.length > 0) this.callStack.pop();
+    if (frame.poppedCall) this.callStack.push(frame.poppedCall);
+
     const prevOpCount = this.opcodeCounts.get(frame.executedMnemonic) ?? 0;
     if (prevOpCount <= 1) this.opcodeCounts.delete(frame.executedMnemonic);
     else this.opcodeCounts.set(frame.executedMnemonic, prevOpCount - 1);
 
-    this.regs = frame.regs;
-    this.prevRegs = frame.prevRegs;
-    this.flags = frame.flags;
-    this.prevFlags = frame.prevFlags;
-    this.status = frame.status === 'exited' ? 'paused' : frame.status;
-    this.exitCode = frame.exitCode;
-    this.stdout = this.stdout.slice(0, frame.stdoutLen);
-    this.syscallsExecuted = frame.syscallsExecuted;
-    this.instructionsExecuted = frame.instructionsExecuted;
+    this.regs = { ...frame.beforeRegs };
+    this.prevRegs = { ...frame.beforePrevRegs };
+    this.xmm = cloneXmm(frame.beforeXmm);
+    this.prevXmm = cloneXmm(frame.beforePrevXmm);
+    this.flags = { ...frame.beforeFlags };
+    this.prevFlags = { ...frame.beforePrevFlags };
+    this.status = frame.beforeStatus === 'exited' ? 'paused' : frame.beforeStatus;
+    this.exitCode = frame.beforeExitCode;
+    this.stdout = frame.beforeStdout;
+    this.syscallsExecuted = frame.beforeSyscalls;
+    this.instructionsExecuted = frame.beforeInstructions;
+    this.lastError = null;
+    this.lastBreakpointNote = null;
+    return true;
+  }
+
+  public stepForward(): boolean {
+    if (this.historyCursor >= this.history.length) return false;
+    const frame = this.history[this.historyCursor];
+    this.historyCursor++;
+
+    for (let i = 0; i < frame.memDeltas.length; i++) {
+      const { addr, newVal } = frame.memDeltas[i];
+      const loc = this.translateAddr(addr);
+      if (loc) loc.buf[loc.offset] = newVal;
+    }
+    if (frame.pushedCall) this.callStack.push(frame.pushedCall);
+    if (frame.poppedCall && this.callStack.length > 0) this.callStack.pop();
+
+    this.opcodeCounts.set(
+      frame.executedMnemonic,
+      (this.opcodeCounts.get(frame.executedMnemonic) ?? 0) + 1,
+    );
+
+    this.regs = { ...frame.afterRegs };
+    this.prevRegs = { ...frame.afterPrevRegs };
+    this.xmm = cloneXmm(frame.afterXmm);
+    this.prevXmm = cloneXmm(frame.afterPrevXmm);
+    this.flags = { ...frame.afterFlags };
+    this.prevFlags = { ...frame.afterPrevFlags };
+    this.status = frame.afterStatus;
+    this.exitCode = frame.afterExitCode;
+    this.stdout = frame.afterStdout;
+    this.syscallsExecuted = frame.afterSyscalls;
+    this.instructionsExecuted = frame.afterInstructions;
     this.lastError = null;
     return true;
   }
 
-  public stepOver(breakpoints: Set<number>): void {
+  public scrubTo(targetIndex: number): void {
+    const clamped = Math.max(0, Math.min(this.history.length, Math.round(targetIndex)));
+    while (this.historyCursor > clamped) {
+      if (!this.stepBack()) break;
+    }
+    while (this.historyCursor < clamped) {
+      if (!this.stepForward()) break;
+    }
+  }
+
+  private checkBreakpointHit(
+    line: number | null,
+    breakpoints: Set<number>,
+    conditions?: Record<number, string>,
+  ): string | null {
+    if (line === null || !breakpoints.has(line)) return null;
+    const cond = conditions?.[line]?.trim();
+    if (!cond) return `Breakpoint hit at line ${line}`;
+    const res = evalDebugExpr(cond, {
+      regs: this.regs,
+      flags: this.flags,
+      symbols: this.program?.symbols,
+      readBytes: (addr, count) => this.readBytes(addr, count),
+    });
+    if (res.ok && res.value !== 0n) {
+      return `Conditional breakpoint hit at line ${line} (${cond})`;
+    }
+    return null;
+  }
+
+  public stepOver(breakpoints: Set<number>, conditions?: Record<number, string>): void {
     if (!this.program) return;
     const idx = this.addrToIndex.get(this.regs.rip);
     if (idx === undefined) return;
@@ -1002,9 +1935,10 @@ export class X64Emulator {
         this.status !== 'error' &&
         this.status !== 'waiting_input'
       ) {
-        const curLine = this.getCurrentLine();
-        if (curLine && breakpoints.has(curLine)) {
+        const hit = this.checkBreakpointHit(this.getCurrentLine(), breakpoints, conditions);
+        if (hit) {
           this.status = 'paused';
+          this.lastBreakpointNote = hit;
           break;
         }
         if (!this.step()) break;
@@ -1015,8 +1949,28 @@ export class X64Emulator {
     this.step();
   }
 
-  public run(breakpoints: Set<number>, maxSteps = 100000): void {
+  public runToLine(
+    targetLine: number,
+    breakpoints: Set<number>,
+    conditions?: Record<number, string>,
+    maxSteps = 100000,
+  ): void {
+    const temp = new Set(breakpoints);
+    temp.add(targetLine);
+    const tempConds = { ...(conditions ?? {}) };
+    delete tempConds[targetLine];
+    this.run(temp, maxSteps, tempConds);
+  }
+
+  public run(
+    breakpoints: Set<number>,
+    maxSteps = 100000,
+    conditions?: Record<number, string>,
+  ): void {
     let steps = 0;
+    this.lastBreakpointNote = null;
+    this.lastWatchpointHit = null;
+    this.pendingWatchpointHit = null;
     while (
       steps < maxSteps &&
       this.status !== 'exited' &&
@@ -1024,14 +1978,20 @@ export class X64Emulator {
       this.status !== 'waiting_input'
     ) {
       if (steps > 0) {
-        const line = this.getCurrentLine();
-        if (line !== null && breakpoints.has(line)) {
+        const hit = this.checkBreakpointHit(this.getCurrentLine(), breakpoints, conditions);
+        if (hit) {
           this.status = 'paused';
+          this.lastBreakpointNote = hit;
           break;
         }
       }
       if (!this.step()) break;
       steps++;
+      if (this.lastWatchpointHit) {
+        this.status = 'paused';
+        this.lastBreakpointNote = this.lastWatchpointHit;
+        break;
+      }
     }
     if (steps >= maxSteps && this.status !== 'exited' && this.status !== 'error') {
       this.status = 'paused';
@@ -1049,29 +2009,61 @@ export class X64Emulator {
     const hotOpcodes = Array.from(this.opcodeCounts.entries())
       .sort((a, b) => b[1] - a[1])
       .slice(0, 10);
+    const openFds: OpenFdInfo[] = [];
+    this.openFds.forEach((v, fd) => openFds.push({ fd, path: v.path, offset: v.offset }));
 
     return {
       regs: { ...this.regs },
       prevRegs: { ...this.prevRegs },
+      xmm: cloneXmm(this.xmm),
+      prevXmm: cloneXmm(this.prevXmm),
+      ymmHi: cloneXmm(this.ymmHi),
       flags: { ...this.flags },
       prevFlags: { ...this.prevFlags },
       rflagsValue: this.packRflags(),
       status: this.status,
       exitCode: this.exitCode,
       lastError: this.lastError,
+      lastBreakpointNote: this.lastBreakpointNote,
+      lastWatchpointHit: this.lastWatchpointHit,
       instructionsExecuted: this.instructionsExecuted,
       syscallsExecuted: this.syscallsExecuted,
       currentLine: this.getCurrentLine(),
       memorySize: this.getAllocatedBytes(),
+      heapBreak: this.heapBreak,
+      openFds,
       stackTop: this.regs.rsp,
       stackBase: this.stackBase,
       stdout: this.stdout,
-      canStepBack: this.history.length > 0,
-      historyDepth: this.history.length,
+      canStepBack: this.historyCursor > 0,
+      canStepForward: this.historyCursor < this.history.length,
+      historyDepth: this.historyCursor,
+      historyIndex: this.historyCursor,
+      historyTotal: this.history.length,
       callStack: [...this.callStack],
       hotOpcodes,
+      coveredLines: Array.from(this.coveredLines),
+      branchStats: Array.from(this.branchStats.values()),
+      patchCount: this.patchHistory.length,
     };
   }
+}
+
+export function formatXmmHex(pair: [bigint, bigint]): string {
+  return pair[1].toString(16).padStart(16, '0') + pair[0].toString(16).padStart(16, '0');
+}
+
+export function xmmToF32x4(pair: [bigint, bigint]): number[] {
+  const buf = new ArrayBuffer(16);
+  const dv = new DataView(buf);
+  dv.setBigUint64(0, pair[0], true);
+  dv.setBigUint64(8, pair[1], true);
+  return [
+    dv.getFloat32(0, true),
+    dv.getFloat32(4, true),
+    dv.getFloat32(8, true),
+    dv.getFloat32(12, true),
+  ];
 }
 
 export function formatHex64(val: bigint, pad = 16): string {

@@ -17,6 +17,8 @@ import {
   BookMarked,
   WifiOff,
   Search,
+  Plus,
+  FileDown,
 } from 'lucide-react';
 import {
   AssemblerDialect,
@@ -24,12 +26,18 @@ import {
   CompiledProgram,
   ElfInfo,
   GP_REGISTERS,
+  MemoryWatchpoint,
   RegisterName,
+  TestCase,
+  TestResult,
+  VfsFile,
+  WatchItem,
   WorkspaceTab,
 } from './engine/types';
 import { EXAMPLE_PROGRAMS } from './engine/examples';
 import { assembleProgram, DATA_BASE } from './engine/assembler';
-import { formatHex64, X64Emulator } from './engine/emulator';
+import { formatHex64, formatXmmHex, X64Emulator } from './engine/emulator';
+import { evalDebugExpr, formatWatchValue } from './engine/expr';
 import { parseElf64 } from './engine/elf';
 import { AsmEditor } from './components/AsmEditor';
 import { RegistersPanel } from './components/RegistersPanel';
@@ -39,10 +47,18 @@ import { DesktopBuildModal } from './components/DesktopBuildModal';
 import { ReferenceModal } from './components/ReferenceModal';
 import { CommandPalette, PaletteAction } from './components/CommandPalette';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
+import { useDesktopBridge } from './hooks/useDesktopBridge';
 
 const STORAGE_KEY = 'x64_playground_workspace_v1';
 const THEME_KEY = 'x64_playground_theme';
 const LOW_RAM_KEY = 'x64_playground_low_ram';
+const WATCH_KEY = 'x64_playground_watches_v1';
+const WATCHPOINTS_KEY = 'x64_playground_watchpoints_v1';
+const VFS_KEY = 'x64_playground_vfs_v1';
+
+const DEFAULT_VFS_FILES: VfsFile[] = [
+  { path: '/notes.txt', content: 'Hello from offline VFS!\n' },
+];
 
 const DIALECT_LABELS: Record<AssemblerDialect, string> = {
   nasm: 'NASM',
@@ -78,9 +94,67 @@ function loadSavedTabs(): WorkspaceTab[] {
   return defaultTabs();
 }
 
+function loadSavedWatches(): WatchItem[] {
+  try {
+    const raw = localStorage.getItem(WATCH_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as WatchItem[];
+    if (Array.isArray(parsed)) {
+      return parsed.filter((w) => w && typeof w.id === 'string' && typeof w.expr === 'string');
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function loadSavedWatchpoints(): MemoryWatchpoint[] {
+  try {
+    const raw = localStorage.getItem(WATCHPOINTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as MemoryWatchpoint[];
+    if (Array.isArray(parsed)) {
+      return parsed.filter(
+        (wp) => wp && typeof wp.id === 'string' && typeof wp.addrExpr === 'string',
+      );
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function loadSavedVfsFiles(): VfsFile[] {
+  try {
+    const raw = localStorage.getItem(VFS_KEY);
+    if (!raw) return DEFAULT_VFS_FILES;
+    const parsed = JSON.parse(raw) as VfsFile[];
+    if (Array.isArray(parsed)) {
+      return parsed.filter((f) => f && typeof f.path === 'string' && typeof f.content === 'string');
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_VFS_FILES;
+}
+
+function starterCodeForDialect(dialect: AssemblerDialect): string {
+  if (dialect === 'gas-att') {
+    return `.section .text\n.globl _start\n_start:\n    mov $60, %rax\n    xor %rdi, %rdi\n    syscall\n`;
+  }
+  if (dialect === 'gas-intel') {
+    return `.intel_syntax noprefix\n.section .text\n.globl _start\n_start:\n    mov rax, 60\n    xor rdi, rdi\n    syscall\n`;
+  }
+  if (dialect === 'fasm') {
+    return `format ELF64 executable 3\nentry _start\n\nsegment readable executable\n_start:\n    mov rax, 60\n    xor rdi, rdi\n    syscall\n`;
+  }
+  return `section .text\nglobal _start\n\n_start:\n    mov rax, 60\n    xor rdi, rdi\n    syscall\n`;
+}
+
 export default function App() {
   const isOnline = useOnlineStatus();
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const desktop = useDesktopBridge();
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     try {
@@ -116,12 +190,21 @@ export default function App() {
   const [program, setProgram] = useState<CompiledProgram | null>(null);
   const [snapshot, setSnapshot] = useState<CPUSnapshot>(() => emuRef.current!.getSnapshot());
   const [breakpoints, setBreakpoints] = useState<Set<number>>(new Set());
+  const [breakpointConditions, setBreakpointConditions] = useState<Record<number, string>>({});
+  const [watchItems, setWatchItems] = useState<WatchItem[]>(loadSavedWatches);
+  const [watchpoints, setWatchpoints] = useState<MemoryWatchpoint[]>(loadSavedWatchpoints);
+  const [vfsFiles, setVfsFiles] = useState<VfsFile[]>(loadSavedVfsFiles);
+  const [testResults, setTestResults] = useState<TestResult[]>([]);
+  const [focusLineReq, setFocusLineReq] = useState<{ line: number; seq: number } | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('disasm');
   const [consoleTab, setConsoleTab] = useState<ConsoleTab>('output');
   const [memoryAddress, setMemoryAddress] = useState<bigint>(DATA_BASE);
   const [elfInfo, setElfInfo] = useState<ElfInfo | null>(null);
-  const [, setCursor] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
+  const [cursor, setCursor] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
   const [stdinQueue, setStdinQueue] = useState('');
+
+  const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  const [tabNameDraft, setTabNameDraft] = useState('');
 
   const [showExamples, setShowExamples] = useState(false);
   const [showRefModal, setShowRefModal] = useState(false);
@@ -129,6 +212,7 @@ export default function App() {
   const [showPalette, setShowPalette] = useState(false);
   const [heatmapEnabled, setHeatmapEnabled] = useState(true);
   const [heatVersion, setHeatVersion] = useState(0);
+  const [memSnapVersion, setMemSnapVersion] = useState(0);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
   const [draggingWindow, setDraggingWindow] = useState(false);
   const [gdbLog, setGdbLog] = useState<string[]>([
@@ -161,6 +245,44 @@ export default function App() {
     }
   }, [tabs]);
 
+  // Persist watch expressions offline in localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(WATCH_KEY, JSON.stringify(watchItems));
+    } catch {
+      // ignore quota
+    }
+  }, [watchItems]);
+
+  // Persist watchpoints & sync with emulator
+  useEffect(() => {
+    emuRef.current?.setWatchpoints(watchpoints);
+    try {
+      localStorage.setItem(WATCHPOINTS_KEY, JSON.stringify(watchpoints));
+    } catch {
+      // ignore
+    }
+  }, [watchpoints]);
+
+  // Persist VFS files & sync with emulator
+  useEffect(() => {
+    emuRef.current?.setVfsFiles(vfsFiles);
+    try {
+      localStorage.setItem(VFS_KEY, JSON.stringify(vfsFiles));
+    } catch {
+      // ignore
+    }
+  }, [vfsFiles]);
+
+  // Build %include map from all workspace tabs so multi-file includes resolve offline
+  const includesMap = useMemo<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const tab of tabs) {
+      map[tab.name] = tab.code;
+    }
+    return map;
+  }, [tabs]);
+
   // Sync low-RAM mode with emulator
   useEffect(() => {
     emuRef.current?.setLowRamMode(lowRamMode);
@@ -172,12 +294,21 @@ export default function App() {
     }
   }, [lowRamMode]);
 
+  const lastBuiltSigRef = useRef<string>('');
+  const currentSourceSig = `${activeTab.id}::${activeTab.dialect}::${activeTab.code}`;
+  const [liveDiagnostics, setLiveDiagnostics] = useState<CompiledProgram['diagnostics']>([]);
+
   const assembleCurrent = useCallback(
     (autoSwitchConsole = false, customStdin?: string): CompiledProgram => {
-      const compiled = assembleProgram(activeTab.code, activeTab.dialect);
+      const compiled = assembleProgram(activeTab.code, activeTab.dialect, includesMap);
+      lastBuiltSigRef.current = `${activeTab.id}::${activeTab.dialect}::${activeTab.code}`;
       setProgram(compiled);
+      setLiveDiagnostics(compiled.diagnostics);
+      emuRef.current!.setVfsFiles(vfsFiles);
+      emuRef.current!.setWatchpoints(watchpoints);
       emuRef.current!.loadProgram(compiled, activeTab.args, customStdin ?? stdinQueue);
       setSnapshot(emuRef.current!.getSnapshot());
+      setMemSnapVersion((v) => v + 1);
       if (compiled.elfBytes) {
         setElfInfo(parseElf64(activeTab.name.replace(/\.[^.]+$/, '') + '.elf', compiled.elfBytes));
       }
@@ -186,7 +317,7 @@ export default function App() {
       }
       return compiled;
     },
-    [activeTab.code, activeTab.dialect, activeTab.args, activeTab.name, stdinQueue],
+    [activeTab.id, activeTab.code, activeTab.dialect, activeTab.args, activeTab.name, stdinQueue, includesMap, vfsFiles, watchpoints],
   );
 
   // Initial assembly on mount so debugger panels are immediately populated
@@ -195,24 +326,35 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Debounced live syntax/semantic checking so mistakes turn red as you type
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      const check = assembleProgram(activeTab.code, activeTab.dialect, includesMap);
+      setLiveDiagnostics(check.diagnostics);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [activeTab.code, activeTab.dialect, includesMap]);
+
   const handleRun = useCallback(() => {
     const currentStatus = snapshot.status;
     let compiled = program;
-    if (!compiled || !compiled.ok || currentStatus === 'exited' || currentStatus === 'idle' || currentStatus === 'error') {
+    const isDirty = lastBuiltSigRef.current !== currentSourceSig;
+    if (isDirty || !compiled || !compiled.ok || currentStatus === 'exited' || currentStatus === 'idle' || currentStatus === 'error') {
       compiled = assembleCurrent(true);
       if (!compiled.ok) return;
     }
-    emuRef.current!.run(breakpoints);
+    emuRef.current!.run(breakpoints, 100000, breakpointConditions);
     const snap = emuRef.current!.getSnapshot();
     setSnapshot(snap);
     if (snap.status === 'exited' || snap.stdout.length > 0 || snap.status === 'waiting_input') {
       setConsoleTab('output');
     }
-  }, [snapshot.status, program, assembleCurrent, breakpoints]);
+  }, [snapshot.status, program, currentSourceSig, assembleCurrent, breakpoints, breakpointConditions]);
 
   const handleStepInto = useCallback(() => {
     let compiled = program;
-    if (!compiled || !compiled.ok || snapshot.status === 'idle' || snapshot.status === 'error') {
+    const isDirty = lastBuiltSigRef.current !== currentSourceSig;
+    if (isDirty || !compiled || !compiled.ok || snapshot.status === 'idle' || snapshot.status === 'error') {
       compiled = assembleCurrent(true);
       if (!compiled.ok) return;
     }
@@ -221,25 +363,37 @@ export default function App() {
     }
     emuRef.current!.step();
     setSnapshot(emuRef.current!.getSnapshot());
-  }, [program, snapshot.status, assembleCurrent, activeTab.args, stdinQueue]);
+  }, [program, currentSourceSig, snapshot.status, assembleCurrent, activeTab.args, stdinQueue]);
 
   const handleStepOver = useCallback(() => {
     let compiled = program;
-    if (!compiled || !compiled.ok || snapshot.status === 'idle' || snapshot.status === 'error') {
+    const isDirty = lastBuiltSigRef.current !== currentSourceSig;
+    if (isDirty || !compiled || !compiled.ok || snapshot.status === 'idle' || snapshot.status === 'error') {
       compiled = assembleCurrent(true);
       if (!compiled.ok) return;
     }
     if (snapshot.status === 'exited') {
       emuRef.current!.loadProgram(compiled, activeTab.args, stdinQueue);
     }
-    emuRef.current!.stepOver(breakpoints);
+    emuRef.current!.stepOver(breakpoints, breakpointConditions);
     setSnapshot(emuRef.current!.getSnapshot());
-  }, [program, snapshot.status, assembleCurrent, activeTab.args, stdinQueue, breakpoints]);
+  }, [program, currentSourceSig, snapshot.status, assembleCurrent, activeTab.args, stdinQueue, breakpoints, breakpointConditions]);
 
   const handleStepBack = useCallback(() => {
     if (emuRef.current!.stepBack()) {
       setSnapshot(emuRef.current!.getSnapshot());
     }
+  }, []);
+
+  const handleStepForward = useCallback(() => {
+    if (emuRef.current!.stepForward()) {
+      setSnapshot(emuRef.current!.getSnapshot());
+    }
+  }, []);
+
+  const handleScrubTo = useCallback((index: number) => {
+    emuRef.current!.scrubTo(index);
+    setSnapshot(emuRef.current!.getSnapshot());
   }, []);
 
   const handleEditRegister = useCallback((reg: RegisterName, val: bigint) => {
@@ -276,8 +430,9 @@ export default function App() {
           '  x/16bx <addr|$reg|sym>  Examine bytes in hex + ASCII',
           '  x/4gx <addr|$reg|sym>   Examine 64-bit qwords',
           '  set $rax = 0x42         Patch a register live',
-          '  b <line> | del <line>   Add or remove breakpoint',
-          '  si | ni | sb | c | r    Step in, over, back, continue, run',
+          '  b <line> [if <cond>]    Add breakpoint (optional condition)',
+          '  del <line>              Remove breakpoint',
+          '  si | ni | sb | sf | c   Step in, over, back, forward, continue',
           '  reset | clear           Reset CPU or clear console',
         );
         return;
@@ -315,15 +470,31 @@ export default function App() {
         append(ok ? `Rewound to RIP = ${formatHex64(s.regs.rip, 6)} (line ${s.currentLine ?? '?'})` : 'History empty.');
         return;
       }
+      if (lower === 'sf' || lower === 'fwd' || lower === 'forward') {
+        const ok = emuRef.current!.stepForward();
+        const s = emuRef.current!.getSnapshot();
+        setSnapshot(s);
+        append(ok ? `Stepped forward to RIP = ${formatHex64(s.regs.rip, 6)} (line ${s.currentLine ?? '?'})` : 'Already at latest frame.');
+        return;
+      }
       if (lower === 'c' || lower === 'continue' || lower === 'r' || lower === 'run') {
         handleRun();
         const s = emuRef.current!.getSnapshot();
-        append(`Status: ${s.status}${s.exitCode !== null ? ` (exit ${s.exitCode})` : ''}`);
+        append(`Status: ${s.status}${s.exitCode !== null ? ` (exit ${s.exitCode})` : ''}${s.lastBreakpointNote ? ` — ${s.lastBreakpointNote}` : ''}`);
         return;
       }
       if (lower === 'reset') {
         handleStop();
         append('Process reset.');
+        return;
+      }
+      const bpCond = cmd.match(/^b(?:reak)?\s+(\d+)\s+if\s+(.+)$/i);
+      if (bpCond) {
+        const ln = parseInt(bpCond[1], 10);
+        const cond = bpCond[2].trim();
+        setBreakpoints((prev) => new Set(prev).add(ln));
+        setBreakpointConditions((prev) => ({ ...prev, [ln]: cond }));
+        append(`Conditional breakpoint set at line ${ln} (if ${cond})`);
         return;
       }
       const bpAdd = lower.match(/^b(?:reak)?\s+(\d+)$/);
@@ -339,6 +510,11 @@ export default function App() {
         setBreakpoints((prev) => {
           const next = new Set(prev);
           next.delete(ln);
+          return next;
+        });
+        setBreakpointConditions((prev) => {
+          const next = { ...prev };
+          delete next[ln];
           return next;
         });
         append(`Breakpoint deleted at line ${ln}`);
@@ -411,11 +587,11 @@ export default function App() {
       const snap = emuRef.current!.getSnapshot();
       setSnapshot(snap);
       if (snap.status === 'paused') {
-        emuRef.current!.run(breakpoints);
+        emuRef.current!.run(breakpoints, 100000, breakpointConditions);
         setSnapshot(emuRef.current!.getSnapshot());
       }
     },
-    [breakpoints],
+    [breakpoints, breakpointConditions],
   );
 
   const handleClearOutput = useCallback(() => {
@@ -476,6 +652,7 @@ export default function App() {
       const id = `tab-${Date.now()}`;
       setTabs((prev) => [...prev, { id, name: file.name, dialect, args: '', code: text }]);
       setActiveTabId(id);
+      desktop.recordRecentFile(file.name, dialect, text);
       return;
     }
 
@@ -484,16 +661,440 @@ export default function App() {
     const info = parseElf64(file.name, buf);
     setElfInfo(info);
     setInspectorTab('elf');
+  }, [desktop]);
+
+  const switchToTab = useCallback(
+    (target: WorkspaceTab) => {
+      setActiveTabId(target.id);
+      setBreakpoints(new Set());
+      setBreakpointConditions({});
+      setTestResults([]);
+      const nextIncludes: Record<string, string> = { ...includesMap, [target.name]: target.code };
+      const compiled = assembleProgram(target.code, target.dialect, nextIncludes);
+      setProgram(compiled);
+      emuRef.current!.setVfsFiles(vfsFiles);
+      emuRef.current!.setWatchpoints(watchpoints);
+      emuRef.current!.loadProgram(compiled, target.args, stdinQueue);
+      setSnapshot(emuRef.current!.getSnapshot());
+      setMemSnapVersion((v) => v + 1);
+      if (compiled.elfBytes) {
+        setElfInfo(parseElf64(target.name.replace(/\.[^.]+$/, '') + '.elf', compiled.elfBytes));
+      }
+    },
+    [stdinQueue, includesMap, vfsFiles, watchpoints],
+  );
+
+  const handleNewTab = useCallback(() => {
+    const idx = tabs.length + 1;
+    const ext =
+      activeTab.dialect === 'gas-att' || activeTab.dialect === 'gas-intel'
+        ? 's'
+        : activeTab.dialect === 'fasm'
+          ? 'fasm'
+          : 'asm';
+    const nextTab: WorkspaceTab = {
+      id: `tab-${Date.now()}`,
+      name: `untitled-${idx}.${ext}`,
+      dialect: activeTab.dialect,
+      args: '',
+      code: starterCodeForDialect(activeTab.dialect),
+    };
+    setTabs((prev) => [...prev, nextTab]);
+    switchToTab(nextTab);
+  }, [tabs.length, activeTab.dialect, switchToTab]);
+
+  const handleCloseTab = useCallback(
+    (id: string) => {
+      if (tabs.length <= 1) return;
+      const idx = tabs.findIndex((t) => t.id === id);
+      const remaining = tabs.filter((t) => t.id !== id);
+      setTabs(remaining);
+      if (activeTabId === id) {
+        const fallback = remaining[Math.max(0, idx - 1)];
+        switchToTab(fallback);
+      }
+    },
+    [tabs, activeTabId, switchToTab],
+  );
+
+  const handleCommitRenameTab = useCallback(() => {
+    if (!editingTabId) return;
+    const trimmed = tabNameDraft.trim();
+    if (trimmed) {
+      setTabs((prev) => prev.map((t) => (t.id === editingTabId ? { ...t, name: trimmed } : t)));
+    }
+    setEditingTabId(null);
+  }, [editingTabId, tabNameDraft]);
+
+  const handleAddWatch = useCallback((expr: string) => {
+    const clean = expr.trim();
+    if (!clean) return;
+    setWatchItems((prev) => [
+      ...prev,
+      { id: `w-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, expr: clean },
+    ]);
+  }, []);
+
+  const handleRemoveWatch = useCallback((id: string) => {
+    setWatchItems((prev) => prev.filter((w) => w.id !== id));
+  }, []);
+
+  const handleAddWatchpoint = useCallback(
+    (addrExpr: string, size: number, mode: 'r' | 'w' | 'rw') => {
+      const clean = addrExpr.trim();
+      if (!clean) return;
+      setWatchpoints((prev) => [
+        ...prev,
+        {
+          id: `wp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          addrExpr: clean,
+          size: Math.max(1, size),
+          mode,
+          enabled: true,
+        },
+      ]);
+    },
+    [],
+  );
+
+  const handleToggleWatchpoint = useCallback((id: string) => {
+    setWatchpoints((prev) =>
+      prev.map((wp) => (wp.id === id ? { ...wp, enabled: !wp.enabled } : wp)),
+    );
+  }, []);
+
+  const handleRemoveWatchpoint = useCallback((id: string) => {
+    setWatchpoints((prev) => prev.filter((wp) => wp.id !== id));
+  }, []);
+
+  const handlePatchByte = useCallback((addr: bigint, value: number) => {
+    emuRef.current!.patchByte(addr, value);
+    setSnapshot(emuRef.current!.getSnapshot());
+  }, []);
+
+  const handleUndoPatch = useCallback(() => {
+    if (emuRef.current!.undoLastPatch()) {
+      setSnapshot(emuRef.current!.getSnapshot());
+    }
+  }, []);
+
+  const handleJumpToLine = useCallback((line: number) => {
+    setFocusLineReq({ line, seq: Date.now() });
+  }, []);
+
+  const handleRunToLine = useCallback(
+    (line: number) => {
+      let compiled = program;
+      if (
+        !compiled ||
+        !compiled.ok ||
+        snapshot.status === 'exited' ||
+        snapshot.status === 'idle' ||
+        snapshot.status === 'error'
+      ) {
+        compiled = assembleCurrent(true);
+        if (!compiled.ok) return;
+      }
+      emuRef.current!.runToLine(line, breakpoints, breakpointConditions);
+      setSnapshot(emuRef.current!.getSnapshot());
+    },
+    [program, snapshot.status, assembleCurrent, breakpoints, breakpointConditions],
+  );
+
+  const handleRenameSymbol = useCallback(
+    (oldName: string, newName: string) => {
+      const cleanOld = oldName.trim();
+      const cleanNew = newName.trim();
+      if (!cleanOld || !cleanNew || cleanOld === cleanNew) return;
+      const escaped = cleanOld.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(?<![A-Za-z0-9_.$])${escaped}(?![A-Za-z0-9_.$])`, 'g');
+      const updated = activeTab.code.replace(regex, cleanNew);
+      if (updated !== activeTab.code) {
+        updateActiveTab({ code: updated });
+      }
+    },
+    [activeTab.code, updateActiveTab],
+  );
+
+  const handleSyncVfsFromRuntime = useCallback(() => {
+    setVfsFiles(emuRef.current!.getVfsFiles());
+  }, []);
+
+  const handleChangeTests = useCallback(
+    (tests: TestCase[]) => {
+      updateActiveTab({ tests });
+    },
+    [updateActiveTab],
+  );
+
+  const handleRunTests = useCallback(() => {
+    const tests = activeTab.tests ?? [];
+    setInspectorTab('tests');
+    if (tests.length === 0) {
+      setTestResults([]);
+      return;
+    }
+    const compiled = assembleProgram(activeTab.code, activeTab.dialect, includesMap);
+    if (!compiled.ok) {
+      setTestResults(
+        tests.map((t) => ({
+          id: t.id,
+          name: t.name,
+          passed: false,
+          details: ['Assembly failed — fix errors in Problems panel first.'],
+          actualExitCode: null,
+          actualStdout: '',
+        })),
+      );
+      setConsoleTab('problems');
+      return;
+    }
+    const results: TestResult[] = tests.map((t) => {
+      const runner = new X64Emulator(true);
+      runner.setVfsFiles(vfsFiles);
+      runner.loadProgram(compiled, t.args ?? activeTab.args, t.stdin ?? '');
+      runner.run(new Set(), 100000);
+      const snap = runner.getSnapshot();
+      const details: string[] = [];
+      let passed = true;
+
+      if (t.expectedExitCode !== undefined) {
+        if (snap.exitCode !== t.expectedExitCode) {
+          passed = false;
+          details.push(`Exit code expected ${t.expectedExitCode}, got ${snap.exitCode ?? 'none'}`);
+        } else {
+          details.push(`Exit code = ${snap.exitCode}`);
+        }
+      }
+      if (t.expectedStdout !== undefined) {
+        const expected = t.expectedStdout.replace(/\\n/g, '\n');
+        if (snap.stdout !== expected) {
+          passed = false;
+          details.push(
+            `Stdout expected ${JSON.stringify(expected)}, got ${JSON.stringify(snap.stdout)}`,
+          );
+        } else {
+          details.push(`Stdout matched (${snap.stdout.length}B)`);
+        }
+      }
+      if (t.expectedReg) {
+        const rawReg = t.expectedReg.reg.toLowerCase();
+        if (!GP_REGISTERS.includes(rawReg as RegisterName)) {
+          passed = false;
+          details.push(`Unknown register "${t.expectedReg.reg}"`);
+          return {
+            id: t.id,
+            name: t.name,
+            passed,
+            details,
+            actualExitCode: snap.exitCode,
+            actualStdout: snap.stdout,
+          };
+        }
+        const regName = rawReg as RegisterName;
+        let expectedVal: bigint | null = null;
+        try {
+          expectedVal = BigInt(t.expectedReg.value.trim());
+        } catch {
+          expectedVal = null;
+        }
+        const actualVal = snap.regs[regName];
+        if (expectedVal === null) {
+          passed = false;
+          details.push(`Invalid expected value "${t.expectedReg.value}" for ${regName}`);
+        } else if (actualVal !== BigInt.asUintN(64, expectedVal)) {
+          passed = false;
+          details.push(
+            `${regName} expected ${formatHex64(expectedVal)}, got ${formatHex64(actualVal)}`,
+          );
+        } else {
+          details.push(`${regName} = ${formatHex64(actualVal)}`);
+        }
+      }
+      if (snap.status === 'error' && snap.lastError) {
+        passed = false;
+        details.push(`Runtime error: ${snap.lastError}`);
+      }
+      if (details.length === 0) {
+        details.push(`Finished with exit code ${snap.exitCode ?? 'none'}`);
+      }
+      return {
+        id: t.id,
+        name: t.name,
+        passed,
+        details,
+        actualExitCode: snap.exitCode,
+        actualStdout: snap.stdout,
+      };
+    });
+    setTestResults(results);
+  }, [activeTab.tests, activeTab.code, activeTab.dialect, activeTab.args, includesMap, vfsFiles]);
+
+  const handleSetBreakpointCondition = useCallback((line: number, condition: string) => {
+    const clean = condition.trim();
+    setBreakpointConditions((prev) => {
+      const next = { ...prev };
+      if (!clean) delete next[line];
+      else next[line] = clean;
+      return next;
+    });
+  }, []);
+
+  const handleRemoveBreakpoint = useCallback((line: number) => {
+    setBreakpoints((prev) => {
+      const next = new Set(prev);
+      next.delete(line);
+      return next;
+    });
+    setBreakpointConditions((prev) => {
+      const next = { ...prev };
+      delete next[line];
+      return next;
+    });
   }, []);
 
   const handleToggleBreakpoint = useCallback((line: number) => {
     setBreakpoints((prev) => {
       const next = new Set(prev);
-      if (next.has(line)) next.delete(line);
-      else next.add(line);
+      if (next.has(line)) {
+        next.delete(line);
+        setBreakpointConditions((conds) => {
+          const updated = { ...conds };
+          delete updated[line];
+          return updated;
+        });
+      } else {
+        next.add(line);
+      }
       return next;
     });
   }, []);
+
+  const handleSaveMemSnapshot = useCallback(() => {
+    emuRef.current!.saveMemorySnapshot(memoryAddress, 256);
+    setMemSnapVersion((v) => v + 1);
+  }, [memoryAddress]);
+
+  const handleClearMemSnapshot = useCallback(() => {
+    emuRef.current!.clearMemorySnapshot();
+    setMemSnapVersion((v) => v + 1);
+  }, []);
+
+  const getSnapshotByte = useCallback((addr: bigint) => {
+    return emuRef.current!.getSnapshotByte(addr);
+  }, []);
+
+  const memSnapInfo = useMemo(
+    () => emuRef.current!.getMemorySnapshotInfo(),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [memSnapVersion, program],
+  );
+
+  const handleExportSessionReport = useCallback(() => {
+    const s = emuRef.current!.getSnapshot();
+    const lines: string[] = [
+      '========================================================================',
+      'x86-64 Playground — Debug Session Report',
+      '========================================================================',
+      `Timestamp:     ${new Date().toISOString()}`,
+      `File:          ${activeTab.name}`,
+      `Dialect:       ${DIALECT_LABELS[activeTab.dialect]}`,
+      `Arguments:     ${activeTab.args || '(none)'}`,
+      `Status:        ${s.status}${s.exitCode !== null ? ` (exit ${s.exitCode})` : ''}`,
+      `Instructions:  ${s.instructionsExecuted}`,
+      `Syscalls:      ${s.syscallsExecuted}`,
+      `History Frame: ${s.historyIndex} / ${s.historyTotal}`,
+      '',
+      '--- BREAKPOINTS ---',
+    ];
+    if (breakpoints.size === 0) {
+      lines.push('(none)');
+    } else {
+      Array.from(breakpoints)
+        .sort((a, b) => a - b)
+        .forEach((ln) => {
+          const cond = breakpointConditions[ln];
+          lines.push(`Line ${ln}${cond ? `  if (${cond})` : ''}`);
+        });
+    }
+
+    lines.push('', '--- WATCH EXPRESSIONS ---');
+    if (watchItems.length === 0) {
+      lines.push('(none)');
+    } else {
+      const ctx = {
+        regs: s.regs,
+        flags: s.flags,
+        symbols: program?.symbols ?? new Map<string, bigint>(),
+        readBytes: (addr: bigint, count: number) => emuRef.current!.readBytes(addr, count),
+      };
+      watchItems.forEach((w) => {
+        const res = evalDebugExpr(w.expr, ctx);
+        lines.push(`${w.expr} = ${res.ok ? formatWatchValue(res.value) : `ERR: ${res.error}`}`);
+      });
+    }
+
+    lines.push('', '--- GENERAL-PURPOSE REGISTERS ---');
+    for (const r of GP_REGISTERS) {
+      lines.push(`${r.padEnd(4)}  ${formatHex64(s.regs[r])}  (${BigInt.asIntN(64, s.regs[r]).toString()})`);
+    }
+    lines.push(
+      `rflags ${formatHex64(s.rflagsValue, 4)}  [CF=${+s.flags.cf} PF=${+s.flags.pf} AF=${+s.flags.af} ZF=${+s.flags.zf} SF=${+s.flags.sf} OF=${+s.flags.of} DF=${+s.flags.df}]`,
+    );
+
+    lines.push('', '--- XMM REGISTERS (128-BIT) ---');
+    s.xmm.forEach((val, idx) => {
+      lines.push(`xmm${idx.toString().padEnd(2)} ${formatXmmHex(val)}`);
+    });
+
+    lines.push('', '--- CALL STACK ---');
+    if (s.callStack.length === 0) {
+      lines.push('(empty)');
+    } else {
+      s.callStack.forEach((f, idx) => {
+        lines.push(`#${idx} target=${formatHex64(f.targetAddr, 6)} ret=${formatHex64(f.returnAddr, 6)} callerLine=${f.callerLine}`);
+      });
+    }
+
+    lines.push('', '--- HOT OPCODES ---');
+    if (s.hotOpcodes.length === 0) {
+      lines.push('(none)');
+    } else {
+      s.hotOpcodes.forEach(([mn, cnt]) => {
+        lines.push(`${mn.padEnd(10)} ${cnt}`);
+      });
+    }
+
+    lines.push('', '--- DISASSEMBLY ---');
+    if (!program || program.instructions.length === 0) {
+      lines.push('(none)');
+    } else {
+      program.instructions.forEach((ins) => {
+        const hex = Array.from(ins.bytes).map((b) => b.toString(16).padStart(2, '0')).join(' ');
+        const mn = ins.repPrefix ? `${ins.repPrefix} ${ins.mnemonic}` : ins.mnemonic;
+        lines.push(
+          `${formatHex64(ins.address, 6)}  ${hex.padEnd(22)} ${mn} ${ins.operandsRaw}`.trimEnd() +
+            `   ; L${ins.sourceLine}`,
+        );
+      });
+    }
+
+    lines.push('', '--- STDOUT ---', s.stdout || '(empty)');
+    if (s.lastError) lines.push('', '--- LAST ERROR ---', s.lastError);
+
+    lines.push('', '--- SOURCE CODE ---', activeTab.code);
+    if (program?.expandedSource && program.macroStats && (program.macroStats.macros > 0 || program.macroStats.repExpansions > 0)) {
+      lines.push('', '--- EXPANDED MACRO SOURCE ---', program.expandedSource);
+    }
+
+    const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeTab.name.replace(/\.[^.]+$/, '') || 'session'}-debug-report.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [activeTab, breakpoints, breakpointConditions, watchItems, program]);
 
   const handleLoadExample = (exampleId: string) => {
     const ex = EXAMPLE_PROGRAMS.find((e) => e.id === exampleId);
@@ -507,11 +1108,16 @@ export default function App() {
     });
     setStdinQueue(ex.stdin ?? '');
     setBreakpoints(new Set());
+    setBreakpointConditions({});
+    setTestResults([]);
     setShowExamples(false);
-    const compiled = assembleProgram(ex.code, ex.dialect);
+    const compiled = assembleProgram(ex.code, ex.dialect, includesMap);
     setProgram(compiled);
+    emuRef.current!.setVfsFiles(vfsFiles);
+    emuRef.current!.setWatchpoints(watchpoints);
     emuRef.current!.loadProgram(compiled, ex.args, ex.stdin ?? '');
     setSnapshot(emuRef.current!.getSnapshot());
+    setMemSnapVersion((v) => v + 1);
     if (compiled.elfBytes) {
       setElfInfo(parseElf64(`${ex.id}.elf`, compiled.elfBytes));
     }
@@ -527,6 +1133,9 @@ export default function App() {
       } else if (e.key === 'F5' && e.shiftKey) {
         e.preventDefault();
         handleStop();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === 'F10') {
+        e.preventDefault();
+        handleRunToLine(cursor.line);
       } else if (e.key === 'F10') {
         e.preventDefault();
         handleStepOver();
@@ -536,6 +1145,9 @@ export default function App() {
       } else if (e.key === 'F11') {
         e.preventDefault();
         handleStepInto();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        handleRunTests();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
         handleSaveFile();
@@ -555,7 +1167,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleRun, handleStop, handleStepOver, handleStepInto, handleStepBack, handleSaveFile, assembleCurrent]);
+  }, [handleRun, handleStop, handleStepOver, handleStepInto, handleStepBack, handleSaveFile, assembleCurrent, handleRunToLine, cursor.line, handleRunTests]);
 
   // Split drag handlers
   const startHorizontalDrag = (e: React.MouseEvent) => {
@@ -608,37 +1220,71 @@ export default function App() {
     () => [
       { id: 'build', label: 'Assemble Program', category: 'Build', shortcut: 'Ctrl+B', onExecute: () => assembleCurrent(true) },
       { id: 'run', label: 'Run / Continue', category: 'Debug', shortcut: 'F5', onExecute: handleRun },
+      { id: 'run-to-cursor', label: 'Run to Cursor', category: 'Debug', shortcut: 'Ctrl+F10', onExecute: () => handleRunToLine(cursor.line) },
       { id: 'step-in', label: 'Step Into Instruction', category: 'Debug', shortcut: 'F11', onExecute: handleStepInto },
       { id: 'step-over', label: 'Step Over Call', category: 'Debug', shortcut: 'F10', onExecute: handleStepOver },
       { id: 'step-back', label: 'Step Back (Undo Instruction)', category: 'Debug', shortcut: '⇧F11', onExecute: handleStepBack },
+      { id: 'step-fwd', label: 'Step Forward (Redo Instruction)', category: 'Debug', onExecute: handleStepForward },
+      { id: 'run-tests', label: 'Run Inline Test Assertions', category: 'Debug', shortcut: 'Ctrl+⇧T', keywords: 'regression assert check', onExecute: handleRunTests },
       { id: 'reset', label: 'Stop / Reset CPU', category: 'Debug', shortcut: '⇧F5', onExecute: handleStop },
       { id: 'view-disasm', label: 'Open Disassembly', category: 'View', onExecute: () => setInspectorTab('disasm') },
+      { id: 'view-cfg', label: 'Open Control-Flow Graph (CFG)', category: 'View', keywords: 'blocks branches graph', onExecute: () => setInspectorTab('cfg') },
       { id: 'view-memory', label: 'Open Memory Hex & Heatmap', category: 'View', onExecute: () => setInspectorTab('memory') },
-      { id: 'view-stack', label: 'Open Stack Frame', category: 'View', onExecute: () => setInspectorTab('stack') },
-      { id: 'view-trace', label: 'Open Call Stack & Opcode Profiler', category: 'View', keywords: 'callstack profile hot', onExecute: () => setInspectorTab('trace') },
-      { id: 'view-macros', label: 'Open Expanded Macro Output', category: 'View', keywords: 'macro rep define preprocessor', onExecute: () => setInspectorTab('macros') },
+      { id: 'view-stack', label: 'Open Stack Frame & ABI Visualizer', category: 'View', keywords: 'sysv win64 shadow', onExecute: () => setInspectorTab('stack') },
+      { id: 'view-trace', label: 'Open Call Stack, Coverage & Branch Profiler', category: 'View', keywords: 'callstack profile hot branch', onExecute: () => setInspectorTab('trace') },
+      { id: 'view-vfs', label: 'Open Virtual Filesystem (VFS)', category: 'View', keywords: 'open read write brk mmap', onExecute: () => setInspectorTab('vfs') },
+      { id: 'view-tests', label: 'Open Inline Test Runner', category: 'View', keywords: 'assert regression pass fail', onExecute: () => setInspectorTab('tests') },
+      { id: 'view-macros', label: 'Open Expanded Macro Output', category: 'View', keywords: 'macro rep define preprocessor include', onExecute: () => setInspectorTab('macros') },
       { id: 'view-elf', label: 'Open ELF64 Inspector', category: 'View', onExecute: () => setInspectorTab('elf') },
       { id: 'toggle-heat', label: heatmapEnabled ? 'Disable Memory Heatmap' : 'Enable Memory Heatmap', category: 'Memory', onExecute: () => setHeatmapEnabled((v) => !v) },
       { id: 'reset-heat', label: 'Clear Memory Heatmap Counts', category: 'Memory', onExecute: handleResetHeatmap },
+      { id: 'snap-save', label: 'Save Memory Snapshot (256B Diff Baseline)', category: 'Memory', onExecute: handleSaveMemSnapshot },
+      { id: 'snap-clear', label: 'Clear Memory Snapshot Diff', category: 'Memory', onExecute: handleClearMemSnapshot },
+      { id: 'undo-patch', label: 'Undo Last Memory Patch', category: 'Memory', keywords: 'revert hex byte patch', onExecute: handleUndoPatch },
+      { id: 'new-tab', label: 'New Workspace Tab', category: 'File', onExecute: handleNewTab },
       { id: 'open-file', label: 'Open Assembly or ELF64 File', category: 'File', shortcut: 'Ctrl+O', onExecute: () => fileInputRef.current?.click() },
       { id: 'save-file', label: 'Save Assembly Source', category: 'File', shortcut: 'Ctrl+S', onExecute: handleSaveFile },
+      { id: 'export-report', label: 'Export Debug Session Report (.txt)', category: 'File', keywords: 'trace registers dump', onExecute: handleExportSessionReport },
       { id: 'export-elf', label: 'Export Static Linux ELF64 Binary', category: 'File', onExecute: handleExportElf },
+      ...desktop.recentFiles.map((rf, idx) => ({
+        id: `recent-${idx}-${rf.name}`,
+        label: `Recent: ${rf.name}`,
+        category: 'Recent',
+        onExecute: () => {
+          const id = `tab-${Date.now()}`;
+          const nextTab: WorkspaceTab = { id, name: rf.name, dialect: rf.dialect, args: '', code: rf.code };
+          setTabs((prev) => [...prev, nextTab]);
+          switchToTab(nextTab);
+        },
+      })),
       { id: 'examples', label: 'Browse Built-in Examples', category: 'Help', onExecute: () => setShowExamples(true) },
       { id: 'ref', label: 'Open Linux & Windows Syscall Reference', category: 'Help', onExecute: () => setShowRefModal(true) },
       { id: 'install', label: 'Desktop Installers (Win / macOS / Linux)', category: 'App', onExecute: () => setShowBuildModal(true) },
+      { id: 'check-updates', label: 'Check for Desktop Updates', category: 'App', onExecute: () => desktop.checkForUpdates() },
       { id: 'theme', label: darkMode ? 'Switch to Light Theme' : 'Switch to Dark Theme', category: 'App', onExecute: () => setDarkMode((v) => !v) },
     ],
     [
       assembleCurrent,
       handleRun,
+      handleRunToLine,
+      cursor.line,
       handleStepInto,
       handleStepOver,
       handleStepBack,
+      handleStepForward,
+      handleRunTests,
       handleStop,
       heatmapEnabled,
       handleResetHeatmap,
+      handleSaveMemSnapshot,
+      handleClearMemSnapshot,
+      handleUndoPatch,
+      handleNewTab,
       handleSaveFile,
+      handleExportSessionReport,
       handleExportElf,
+      desktop,
+      switchToTab,
       darkMode,
     ],
   );
@@ -861,17 +1507,135 @@ export default function App() {
           className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
           style={{ flexBasis: `${100 - rightPaneWidth}%` }}
         >
-          <div className="min-h-[220px] flex-1 overflow-hidden">
+          {/* Compact multi-tab workspace bar */}
+          <div className="flex h-[26px] shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]">
+            <div className="flex h-full min-w-0 flex-1 items-center overflow-x-auto">
+              {tabs.map((tab) => {
+                const active = tab.id === activeTab.id;
+                const isEditing = editingTabId === tab.id;
+                return (
+                  <div
+                    key={tab.id}
+                    onClick={() => {
+                      if (!active) switchToTab(tab);
+                    }}
+                    onDoubleClick={() => {
+                      setEditingTabId(tab.id);
+                      setTabNameDraft(tab.name);
+                    }}
+                    title="Click to switch · Double-click to rename"
+                    className={`group flex h-full shrink-0 cursor-pointer items-center gap-1.5 border-r border-[var(--border-hairline)] px-2.5 text-[11px] font-mono select-none ${
+                      active
+                        ? 'border-t-2 border-t-[var(--accent)] bg-[var(--bg-editor)] text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {isEditing ? (
+                      <input
+                        type="text"
+                        autoFocus
+                        value={tabNameDraft}
+                        onChange={(e) => setTabNameDraft(e.target.value)}
+                        onBlur={handleCommitRenameTab}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') handleCommitRenameTab();
+                          if (e.key === 'Escape') setEditingTabId(null);
+                        }}
+                        className="w-24 bg-[var(--bg-surface)] px-1 text-[11px] font-mono text-[var(--text-primary)] outline-none ring-1 ring-[var(--accent)]"
+                      />
+                    ) : (
+                      <span className="max-w-[130px] truncate">{tab.name}</span>
+                    )}
+                    {tabs.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleCloseTab(tab.id);
+                        }}
+                        title="Close tab"
+                        className="p-0.5 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+              <button
+                type="button"
+                onClick={handleNewTab}
+                title="New assembly file tab"
+                className="inline-flex h-full w-7 shrink-0 items-center justify-center text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Plus className="h-3 w-3" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleExportSessionReport}
+              title="Export complete debug session report (.txt)"
+              className="inline-flex h-full shrink-0 items-center gap-1 border-l border-[var(--border-hairline)] px-2 text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+            >
+              <FileDown className="h-3 w-3" />
+              <span className="hidden sm:inline">Report</span>
+            </button>
+          </div>
+
+          <div className="min-h-[200px] flex-1 overflow-hidden">
             <AsmEditor
               code={activeTab.code}
               onChange={(val) => updateActiveTab({ code: val })}
               dialect={activeTab.dialect}
               breakpoints={breakpoints}
+              breakpointConditions={breakpointConditions}
               onToggleBreakpoint={handleToggleBreakpoint}
               currentLine={snapshot.currentLine}
-              diagnostics={program?.diagnostics ?? []}
+              coveredLines={snapshot.coveredLines}
+              diagnostics={liveDiagnostics}
               onCursorMove={(line, col) => setCursor({ line, col })}
+              onRunToLine={handleRunToLine}
+              focusLineRequest={focusLineReq}
+              onRenameSymbol={handleRenameSymbol}
             />
+          </div>
+
+          {/* Live execution timeline scrubber */}
+          <div className="flex h-6 shrink-0 items-center gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2 text-[10.5px]">
+            <button
+              type="button"
+              onClick={handleStepBack}
+              disabled={!snapshot.canStepBack}
+              title="Step Back (Shift+F11)"
+              className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-30"
+            >
+              <StepBack className="h-3 w-3" />
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={Math.max(1, snapshot.historyTotal)}
+              value={snapshot.historyTotal === 0 ? 0 : snapshot.historyIndex}
+              disabled={snapshot.historyTotal === 0}
+              onChange={(e) => handleScrubTo(Number(e.target.value))}
+              aria-label="Execution timeline scrubber"
+              className="h-1 flex-1 cursor-pointer accent-[var(--accent)] disabled:cursor-default disabled:opacity-35"
+            />
+            <button
+              type="button"
+              onClick={handleStepForward}
+              disabled={!snapshot.canStepForward}
+              title="Step Forward"
+              className="inline-flex h-4 w-4 shrink-0 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-30"
+            >
+              <StepForward className="h-3 w-3" />
+            </button>
+            <span className="shrink-0 font-mono text-[10px] text-[var(--text-muted)] tabular-nums whitespace-nowrap">
+              {snapshot.historyTotal > 0
+                ? `${snapshot.historyIndex}/${snapshot.historyTotal} · #${snapshot.instructionsExecuted}`
+                : 'Timeline empty'}
+            </span>
           </div>
 
           <div
@@ -885,12 +1649,13 @@ export default function App() {
               activeTab={consoleTab}
               onTabChange={setConsoleTab}
               snapshot={snapshot}
-              diagnostics={program?.diagnostics ?? []}
+              diagnostics={liveDiagnostics}
               stdinQueue={stdinQueue}
               onSendStdin={handleSendStdin}
               onClearOutput={handleClearOutput}
               gdbLog={gdbLog}
               onRunGdbCommand={handleRunGdbCommand}
+              onJumpToLine={handleJumpToLine}
             />
           </div>
         </div>
@@ -907,14 +1672,27 @@ export default function App() {
           className="flex min-h-[260px] lg:min-h-0 flex-col overflow-hidden border-t lg:border-t-0 border-[var(--border-hairline)]"
           style={{ flexBasis: `${rightPaneWidth}%` }}
         >
-          <div className="shrink-0 border-b border-[var(--border-hairline)] overflow-hidden" style={{ maxHeight: '42%' }}>
+          <div className="shrink-0 border-b border-[var(--border-hairline)] overflow-hidden" style={{ maxHeight: '46%' }}>
             <RegistersPanel
               snapshot={snapshot}
+              program={program}
+              readBytes={readBytes}
               onInspectAddress={(addr) => {
                 setMemoryAddress(addr);
                 setInspectorTab('memory');
               }}
               onEditRegister={handleEditRegister}
+              watchItems={watchItems}
+              onAddWatch={handleAddWatch}
+              onRemoveWatch={handleRemoveWatch}
+              breakpoints={breakpoints}
+              breakpointConditions={breakpointConditions}
+              onSetBreakpointCondition={handleSetBreakpointCondition}
+              onRemoveBreakpoint={handleRemoveBreakpoint}
+              watchpoints={watchpoints}
+              onAddWatchpoint={handleAddWatchpoint}
+              onToggleWatchpoint={handleToggleWatchpoint}
+              onRemoveWatchpoint={handleRemoveWatchpoint}
             />
           </div>
           <div className="min-h-0 flex-1 overflow-hidden">
@@ -931,8 +1709,24 @@ export default function App() {
               onToggleHeatmap={() => setHeatmapEnabled((v) => !v)}
               onResetHeatmap={handleResetHeatmap}
               heatVersion={heatVersion}
+              hasMemSnapshot={memSnapInfo !== null}
+              memSnapshotAddr={memSnapInfo?.baseAddr ?? null}
+              onSaveMemSnapshot={handleSaveMemSnapshot}
+              onClearMemSnapshot={handleClearMemSnapshot}
+              getSnapshotByte={getSnapshotByte}
+              onPatchByte={handlePatchByte}
+              onUndoPatch={handleUndoPatch}
               breakpoints={breakpoints}
+              breakpointConditions={breakpointConditions}
               onToggleBreakpoint={handleToggleBreakpoint}
+              onJumpToLine={handleJumpToLine}
+              vfsFiles={vfsFiles}
+              onChangeVfsFiles={setVfsFiles}
+              onSyncVfsFromRuntime={handleSyncVfsFromRuntime}
+              tests={activeTab.tests ?? []}
+              testResults={testResults}
+              onChangeTests={handleChangeTests}
+              onRunTests={handleRunTests}
               elfInfo={elfInfo}
               onLoadElfFile={handleOpenFileObj}
               onExportElf={handleExportElf}
@@ -955,6 +1749,35 @@ export default function App() {
         <div className="fixed bottom-3 right-3 z-50 flex items-center gap-1.5 border border-amber-500/40 bg-amber-600 px-2.5 py-1 text-[11px] font-medium text-white shadow">
           <WifiOff className="h-3 w-3" />
           Offline
+        </div>
+      )}
+
+      {/* Dismissible manual desktop update check notice */}
+      {desktop.updateState.status !== 'idle' && (
+        <div className="fixed bottom-3 left-3 z-50 flex max-w-sm items-center gap-2 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3 py-1.5 text-[11px] text-[var(--text-primary)] shadow-lg">
+          <span className="truncate">
+            {desktop.updateState.status === 'checking'
+              ? 'Checking GitHub Releases...'
+              : desktop.updateState.message}
+          </span>
+          {desktop.updateState.url && (
+            <a
+              href={desktop.updateState.url}
+              target="_blank"
+              rel="noreferrer"
+              className="shrink-0 font-medium text-[var(--accent)] underline"
+            >
+              Open
+            </a>
+          )}
+          <button
+            type="button"
+            onClick={desktop.dismissUpdateState}
+            aria-label="Dismiss update message"
+            className="shrink-0 p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          >
+            <X className="h-3 w-3" />
+          </button>
         </div>
       )}
 
@@ -1035,6 +1858,9 @@ export default function App() {
         onClose={() => setShowBuildModal(false)}
         canInstallPWA={isInstallable}
         onInstallPWA={install}
+        isTauri={desktop.isTauri}
+        updateState={desktop.updateState}
+        onCheckUpdates={desktop.checkForUpdates}
       />
 
       {/* Keyboard-Driven Command Palette (Ctrl+K / Ctrl+Shift+P) */}

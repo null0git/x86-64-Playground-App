@@ -24,7 +24,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self';"
+      "csp": "default-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' https://api.github.com;"
     }
   },
   "bundle": {
@@ -33,6 +33,20 @@
     "shortDescription": "Offline x86-64 Assembly IDE & Debugger",
     "longDescription": "Write, assemble, execute, and debug x86-64 Assembly programs completely offline with minimal RAM usage on Windows, macOS, and Linux.",
     "category": "DeveloperTool",
+    "fileAssociations": [
+      {
+        "ext": ["asm", "nasm", "s", "fasm"],
+        "name": "x86-64 Assembly Source",
+        "role": "Editor",
+        "mimeType": "text/x-asm"
+      },
+      {
+        "ext": ["elf"],
+        "name": "ELF64 Executable",
+        "role": "Viewer",
+        "mimeType": "application/x-elf"
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

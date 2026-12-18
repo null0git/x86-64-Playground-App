@@ -1,15 +1,41 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Upload, Download, FileCode2, Copy, Check, Flame, RotateCcw } from 'lucide-react';
+import {
+  Upload,
+  Download,
+  FileCode2,
+  Copy,
+  Check,
+  Flame,
+  RotateCcw,
+  Camera,
+  X,
+} from 'lucide-react';
 import {
   CPUSnapshot,
   CompiledProgram,
   ElfInfo,
   MemoryHeatEntry,
   RegisterName,
+  TestCase,
+  TestResult,
+  VfsFile,
 } from '../engine/types';
 import { formatHex64 } from '../engine/emulator';
+import { getOpcodeDoc } from '../engine/opcodes';
+import { bytesToCArray, bytesToHexString, bytesToPythonBytes } from '../engine/shellcode';
+import { CfgPanel } from './CfgPanel';
+import { TestsPanel, VfsPanel } from './VfsTestsPanels';
 
-export type InspectorTab = 'disasm' | 'memory' | 'stack' | 'trace' | 'macros' | 'elf';
+export type InspectorTab =
+  | 'disasm'
+  | 'cfg'
+  | 'memory'
+  | 'stack'
+  | 'trace'
+  | 'vfs'
+  | 'tests'
+  | 'macros'
+  | 'elf';
 
 interface MemoryPanelProps {
   activeTab: InspectorTab;
@@ -24,8 +50,24 @@ interface MemoryPanelProps {
   onToggleHeatmap: () => void;
   onResetHeatmap: () => void;
   heatVersion: number;
+  hasMemSnapshot: boolean;
+  memSnapshotAddr: bigint | null;
+  onSaveMemSnapshot: () => void;
+  onClearMemSnapshot: () => void;
+  getSnapshotByte: (addr: bigint) => number | undefined;
+  onPatchByte: (addr: bigint, value: number) => void;
+  onUndoPatch: () => void;
   breakpoints: Set<number>;
+  breakpointConditions?: Record<number, string>;
   onToggleBreakpoint: (line: number) => void;
+  onJumpToLine: (line: number) => void;
+  vfsFiles: VfsFile[];
+  onChangeVfsFiles: (files: VfsFile[]) => void;
+  onSyncVfsFromRuntime: () => void;
+  tests: TestCase[];
+  testResults: TestResult[];
+  onChangeTests: (tests: TestCase[]) => void;
+  onRunTests: () => void;
   elfInfo: ElfInfo | null;
   onLoadElfFile: (file: File) => void;
   onExportElf: () => void;
@@ -50,6 +92,14 @@ function getHeatBackground(
   return `rgba(59, 130, 246, ${alpha.toFixed(2)})`;
 }
 
+interface BranchArc {
+  fromIdx: number;
+  toIdx: number;
+  lane: number;
+  isBackward: boolean;
+  isUncond: boolean;
+}
+
 export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   activeTab,
   onTabChange,
@@ -63,17 +113,38 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   onToggleHeatmap,
   onResetHeatmap,
   heatVersion,
+  hasMemSnapshot,
+  memSnapshotAddr,
+  onSaveMemSnapshot,
+  onClearMemSnapshot,
+  getSnapshotByte,
+  onPatchByte,
+  onUndoPatch,
   breakpoints,
+  breakpointConditions,
   onToggleBreakpoint,
+  onJumpToLine,
+  vfsFiles,
+  onChangeVfsFiles,
+  onSyncVfsFromRuntime,
+  tests,
+  testResults,
+  onChangeTests,
+  onRunTests,
   elfInfo,
   onLoadElfFile,
   onExportElf,
 }) => {
   const [addrInput, setAddrInput] = useState(formatHex64(memoryAddress, 6));
   const [selectedByteAddr, setSelectedByteAddr] = useState<bigint>(memoryAddress);
+  const [editingByteAddr, setEditingByteAddr] = useState<bigint | null>(null);
+  const [byteDraft, setByteDraft] = useState('');
   const [draggingElf, setDraggingElf] = useState(false);
   const [copiedDisasm, setCopiedDisasm] = useState(false);
+  const [copiedShell, setCopiedShell] = useState<string | null>(null);
   const [copiedMacros, setCopiedMacros] = useState(false);
+  const [hoveredMnemonic, setHoveredMnemonic] = useState<string | null>(null);
+  const [stackAbi, setStackAbi] = useState<'sysv' | 'win64'>('sysv');
 
   useEffect(() => {
     setAddrInput(formatHex64(memoryAddress, 6));
@@ -98,7 +169,8 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
           .map((b) => b.toString(16).padStart(2, '0'))
           .join(' ')
           .padEnd(20, ' ');
-        return `${formatHex64(ins.address, 6)}:  ${hx}  ${ins.mnemonic} ${ins.operandsRaw}`.trimEnd();
+        const mnem = ins.repPrefix ? `${ins.repPrefix} ${ins.mnemonic}` : ins.mnemonic;
+        return `${formatHex64(ins.address, 6)}:  ${hx}  ${mnem} ${ins.operandsRaw}`.trimEnd();
       })
       .join('\n');
     handleCopyText(text, setCopiedDisasm);
@@ -128,6 +200,41 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     });
     return map;
   }, [program]);
+
+  // Compute compact branch/jump-target arcs for Disassembly view
+  const branchArcs = useMemo<BranchArc[]>(() => {
+    if (!program?.instructions.length) return [];
+    const addrToIdx = new Map<string, number>();
+    program.instructions.forEach((ins, i) => addrToIdx.set(ins.address.toString(16), i));
+    const arcs: BranchArc[] = [];
+    let laneCounter = 0;
+
+    program.instructions.forEach((ins, fromIdx) => {
+      const m = ins.mnemonic.toLowerCase();
+      if (!(m === 'jmp' || m === 'loop' || (m.startsWith('j') && m.length >= 2))) return;
+      const targetOp = ins.operands[0];
+      if (!targetOp) return;
+      let targetAddr: bigint | undefined;
+      if (targetOp.kind === 'label' && targetOp.label) {
+        targetAddr = program.symbols.get(targetOp.label);
+      } else if (targetOp.kind === 'imm' && targetOp.imm !== undefined) {
+        targetAddr = targetOp.imm;
+      }
+      if (targetAddr === undefined) return;
+      const toIdx = addrToIdx.get(targetAddr.toString(16));
+      if (toIdx === undefined || toIdx === fromIdx) return;
+      arcs.push({
+        fromIdx,
+        toIdx,
+        lane: laneCounter++ % 4,
+        isBackward: toIdx < fromIdx,
+        isUncond: m === 'jmp',
+      });
+    });
+    return arcs.slice(0, 18);
+  }, [program]);
+
+  const hoveredDoc = hoveredMnemonic ? getOpcodeDoc(hoveredMnemonic) : null;
 
   const resolveAddrInput = (raw: string) => {
     const trimmed = raw.trim().toLowerCase();
@@ -160,27 +267,56 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     const data = readBytes(aligned, total);
     const rows: {
       addr: bigint;
-      bytes: { addr: bigint; val: number; hex: string; heat?: MemoryHeatEntry }[];
+      bytes: {
+        addr: bigint;
+        val: number;
+        hex: string;
+        heat?: MemoryHeatEntry;
+        snapByte?: number;
+        changedFromSnap: boolean;
+      }[];
       ascii: string;
     }[] = [];
     for (let i = 0; i < total; i += 16) {
-      const rowBytes: { addr: bigint; val: number; hex: string; heat?: MemoryHeatEntry }[] = [];
+      const rowBytes = [];
       let ascii = '';
       for (let j = 0; j < 16; j++) {
         const b = data[i + j];
         const bAddr = aligned + BigInt(i + j);
+        const snapByte = hasMemSnapshot ? getSnapshotByte(bAddr) : undefined;
         rowBytes.push({
           addr: bAddr,
           val: b,
           hex: b.toString(16).padStart(2, '0'),
           heat: getHeat(bAddr),
+          snapByte,
+          changedFromSnap: snapByte !== undefined && snapByte !== b,
         });
         ascii += b >= 32 && b <= 126 ? String.fromCharCode(b) : '.';
       }
       rows.push({ addr: aligned + BigInt(i), bytes: rowBytes, ascii });
     }
     return rows;
-  }, [activeTab, memoryAddress, readBytes, getHeat, snapshot.instructionsExecuted, heatVersion]);
+  }, [
+    activeTab,
+    memoryAddress,
+    readBytes,
+    getHeat,
+    getSnapshotByte,
+    hasMemSnapshot,
+    snapshot.instructionsExecuted,
+    snapshot.patchCount,
+    heatVersion,
+  ]);
+
+  const diffCount = useMemo(() => {
+    if (!hasMemSnapshot) return 0;
+    let c = 0;
+    for (const r of memRows) {
+      for (const b of r.bytes) if (b.changedFromSnap) c++;
+    }
+    return c;
+  }, [hasMemSnapshot, memRows]);
 
   const inspectorValues = useMemo(() => {
     if (activeTab !== 'memory') return null;
@@ -195,8 +331,16 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     const f32Raw = view.getFloat32(0, true);
     const f32 = Number.isFinite(f32Raw) ? f32Raw.toPrecision(5) : String(f32Raw);
     const ch = u8 >= 32 && u8 <= 126 ? `'${String.fromCharCode(u8)}'` : '.';
-    return { u8, i8, u16, u32, i32, u64, f32, ch };
-  }, [activeTab, selectedByteAddr, readBytes, snapshot.instructionsExecuted]);
+    const snapByte = hasMemSnapshot ? getSnapshotByte(selectedByteAddr) : undefined;
+    return { u8, i8, u16, u32, i32, u64, f32, ch, snapByte };
+  }, [
+    activeTab,
+    selectedByteAddr,
+    readBytes,
+    hasMemSnapshot,
+    getSnapshotByte,
+    snapshot.instructionsExecuted,
+  ]);
 
   const stackSlots = useMemo(() => {
     if (activeTab !== 'stack') return [];
@@ -222,16 +366,21 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
       }
       const tags: string[] = [];
       if (addr === snapshot.regs.rsp) tags.push('RSP');
-      if (addr === snapshot.regs.rbp) tags.push('RBP');
+      if (addr === snapshot.regs.rbp) tags.push('RBP (saved)');
+      else if (addr === snapshot.regs.rbp + 8n && snapshot.regs.rbp !== snapshot.regs.rsp) {
+        tags.push('Saved RIP');
+      } else if (
+        stackAbi === 'win64' &&
+        addr >= snapshot.regs.rsp &&
+        addr < snapshot.regs.rsp + 32n &&
+        snapshot.callStack.length > 0
+      ) {
+        tags.push('Shadow');
+      } else if (addr < snapshot.regs.rbp) {
+        tags.push(`Local [rbp-${Number(snapshot.regs.rbp - addr)}]`);
+      }
       const sym = addrToSymbol.get(val.toString(16));
-      slots.push({
-        offset: i * 8,
-        addr,
-        value: val,
-        tag: tags.join(' / '),
-        sym,
-        preview,
-      });
+      slots.push({ offset: i * 8, addr, value: val, tag: tags.join(' / '), sym, preview });
     }
     return slots;
   }, [
@@ -242,6 +391,8 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     snapshot.instructionsExecuted,
     readBytes,
     addrToSymbol,
+    stackAbi,
+    snapshot.callStack.length,
   ]);
 
   const expandedLines = useMemo(() => {
@@ -249,18 +400,39 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     return program.expandedSource.split('\n');
   }, [program?.expandedSource]);
 
-  const maxOpcodeCount = useMemo(() => {
-    return snapshot.hotOpcodes.length > 0 ? snapshot.hotOpcodes[0][1] : 1;
-  }, [snapshot.hotOpcodes]);
+  const maxOpcodeCount = useMemo(
+    () => (snapshot.hotOpcodes.length > 0 ? snapshot.hotOpcodes[0][1] : 1),
+    [snapshot.hotOpcodes],
+  );
 
   const tabs: { id: InspectorTab; label: string }[] = [
     { id: 'disasm', label: 'Disasm' },
+    { id: 'cfg', label: 'CFG' },
     { id: 'memory', label: 'Memory' },
     { id: 'stack', label: 'Stack' },
     { id: 'trace', label: 'Trace' },
+    { id: 'vfs', label: 'VFS' },
+    { id: 'tests', label: 'Tests' },
     { id: 'macros', label: 'Macros' },
     { id: 'elf', label: 'ELF64' },
   ];
+
+  const handleCopyShellcode = async (mode: 'hex' | 'c' | 'py') => {
+    if (!program?.textBytes.length) return;
+    const text =
+      mode === 'hex'
+        ? bytesToHexString(program.textBytes, true)
+        : mode === 'c'
+          ? bytesToCArray(program.textBytes)
+          : bytesToPythonBytes(program.textBytes);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedShell(mode);
+      setTimeout(() => setCopiedShell(null), 1500);
+    } catch {
+      // clipboard unavailable
+    }
+  };
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -268,6 +440,8 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     const file = e.dataTransfer.files?.[0];
     if (file) onLoadElfFile(file);
   };
+
+  const ROW_H = 23;
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
@@ -296,19 +470,32 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
         </div>
         <div className="flex items-center gap-1 shrink-0 pl-2">
           {activeTab === 'disasm' && program?.instructions.length ? (
-            <button
-              type="button"
-              onClick={handleCopyDisasm}
-              title="Copy disassembly listing"
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              {copiedDisasm ? (
-                <Check className="h-3 w-3 text-[var(--state-ok)]" />
-              ) : (
-                <Copy className="h-3 w-3" />
-              )}
-              {copiedDisasm ? 'Copied' : 'Copy'}
-            </button>
+            <div className="flex items-center gap-1">
+              {(['hex', 'c', 'py'] as const).map((fmt) => (
+                <button
+                  key={fmt}
+                  type="button"
+                  onClick={() => handleCopyShellcode(fmt)}
+                  title={`Copy .text machine bytes as ${fmt === 'hex' ? '\\x.. shellcode' : fmt === 'c' ? 'C byte array' : 'Python bytes'}`}
+                  className="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {copiedShell === fmt ? 'OK' : fmt === 'c' ? 'C[]' : fmt}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={handleCopyDisasm}
+                title="Copy disassembly listing"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                {copiedDisasm ? (
+                  <Check className="h-3 w-3 text-[var(--state-ok)]" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                {copiedDisasm ? 'Copied' : 'Copy'}
+              </button>
+            </div>
           ) : activeTab === 'memory' ? (
             <button
               type="button"
@@ -337,69 +524,146 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
         </div>
       </div>
 
-      {/* Disassembly tab */}
+      {/* Disassembly tab with Jump-Target SVG Arrows & Offline Opcode Tooltip */}
       {activeTab === 'disasm' && (
-        <div className="flex-1 overflow-auto p-1 font-mono text-[12px]">
-          {!program || program.instructions.length === 0 ? (
-            <div className="p-4 text-xs text-[var(--text-muted)]">
-              Assemble your program to inspect machine instructions and addresses.
+        <div className="flex flex-1 flex-col overflow-hidden">
+          <div className="flex-1 overflow-auto p-1 font-mono text-[12px]">
+            {!program || program.instructions.length === 0 ? (
+              <div className="p-4 text-xs text-[var(--text-muted)]">
+                Assemble your program to inspect machine instructions and addresses.
+              </div>
+            ) : (
+              <div className="relative flex min-w-0">
+                {/* Jump-target arrow gutter */}
+                {branchArcs.length > 0 && (
+                  <svg
+                    width={34}
+                    height={program.instructions.length * ROW_H}
+                    className="shrink-0 select-none pointer-events-none"
+                    aria-hidden="true"
+                  >
+                    {branchArcs.map((arc, idx) => {
+                      const y1 = arc.fromIdx * ROW_H + ROW_H / 2;
+                      const y2 = arc.toIdx * ROW_H + ROW_H / 2;
+                      const xLane = 28 - arc.lane * 6;
+                      const color = arc.isBackward
+                        ? '#e0af68'
+                        : arc.isUncond
+                          ? '#7aa2d4'
+                          : '#73b87e';
+                      const d = `M 32 ${y1} L ${xLane} ${y1} L ${xLane} ${y2} L 30 ${y2}`;
+                      return (
+                        <g key={idx} opacity={0.75}>
+                          <path d={d} fill="none" stroke={color} strokeWidth={1.15} />
+                          <polygon
+                            points={`33,${y2} 28,${y2 - 2.6} 28,${y2 + 2.6}`}
+                            fill={color}
+                          />
+                        </g>
+                      );
+                    })}
+                  </svg>
+                )}
+
+                <table className="flex-1 border-collapse min-w-0">
+                  <tbody>
+                    {program.instructions.map((ins, i) => {
+                      const isRip = ins.address === snapshot.regs.rip;
+                      const hasBp = breakpoints.has(ins.sourceLine);
+                      const isCond = Boolean(breakpointConditions?.[ins.sourceLine]?.trim());
+                      const hexBytes = Array.from(ins.bytes)
+                        .map((b) => b.toString(16).padStart(2, '0'))
+                        .join(' ');
+                      const mnem = ins.repPrefix
+                        ? `${ins.repPrefix} ${ins.mnemonic}`
+                        : ins.mnemonic;
+                      return (
+                        <tr
+                          key={`${ins.address}-${i}`}
+                          style={{ height: ROW_H }}
+                          onClick={() => onToggleBreakpoint(ins.sourceLine)}
+                          onMouseEnter={() => setHoveredMnemonic(ins.mnemonic)}
+                          onMouseLeave={() => setHoveredMnemonic(null)}
+                          title="Click to toggle breakpoint · Hover for offline opcode reference"
+                          className={`cursor-pointer border-b border-[var(--border-hairline)]/40 transition-colors hover:bg-[var(--bg-hover)] ${
+                            isRip
+                              ? 'bg-emerald-500/15 font-semibold text-emerald-500'
+                              : hasBp
+                                ? 'bg-red-500/10'
+                                : 'text-[var(--text-primary)]'
+                          }`}
+                        >
+                          <td className="w-5 pl-1 text-center">
+                            {isRip ? (
+                              '▸'
+                            ) : hasBp ? (
+                              <span
+                                className={`inline-block h-2 w-2 rounded-full ${
+                                  isCond ? 'bg-amber-400' : 'bg-red-500'
+                                }`}
+                              />
+                            ) : (
+                              ''
+                            )}
+                          </td>
+                          <td className="whitespace-nowrap pr-2 text-[var(--text-muted)] tabular-nums">
+                            {formatHex64(ins.address, 6)}
+                          </td>
+                          <td className="hidden xl:table-cell whitespace-nowrap pr-3 text-[11px] text-[var(--text-muted)]">
+                            {hexBytes.padEnd(18, ' ')}
+                          </td>
+                          <td className="pr-2 whitespace-nowrap">
+                            <span className="mr-2 font-medium text-[var(--syn-instr)]">
+                              {mnem}
+                            </span>
+                            <span className="text-[var(--text-secondary)]">{ins.operandsRaw}</span>
+                          </td>
+                          <td className="pr-2 text-right text-[11px] text-[var(--text-muted)] tabular-nums">
+                            :{ins.sourceLine}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Offline Opcode Reference Hover Bar */}
+          {hoveredDoc && (
+            <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="font-mono font-semibold text-[var(--syn-instr)] mr-1.5">
+                    {hoveredDoc.syntax}
+                  </span>
+                  <span className="text-[var(--text-primary)] font-medium">{hoveredDoc.title}</span>
+                </div>
+                <span className="font-mono text-[10px] text-[var(--text-muted)]">
+                  {hoveredDoc.encoding} · Flags: {hoveredDoc.flags}
+                </span>
+              </div>
+              <div className="mt-0.5 text-[10.5px] text-[var(--text-secondary)]">
+                {hoveredDoc.summary}
+              </div>
             </div>
-          ) : (
-            <table className="w-full border-collapse">
-              <tbody>
-                {program.instructions.map((ins, i) => {
-                  const isRip = ins.address === snapshot.regs.rip;
-                  const hasBp = breakpoints.has(ins.sourceLine);
-                  const hexBytes = Array.from(ins.bytes)
-                    .map((b) => b.toString(16).padStart(2, '0'))
-                    .join(' ');
-                  return (
-                    <tr
-                      key={`${ins.address}-${i}`}
-                      onClick={() => onToggleBreakpoint(ins.sourceLine)}
-                      title="Click to toggle breakpoint"
-                      className={`cursor-pointer border-b border-[var(--border-hairline)]/40 transition-colors hover:bg-[var(--bg-hover)] ${
-                        isRip
-                          ? 'bg-emerald-500/15 font-semibold text-emerald-500'
-                          : hasBp
-                            ? 'bg-red-500/10'
-                            : 'text-[var(--text-primary)]'
-                      }`}
-                    >
-                      <td className="w-5 pl-1.5 text-center">
-                        {isRip ? (
-                          '▸'
-                        ) : hasBp ? (
-                          <span className="inline-block h-2 w-2 rounded-full bg-red-500" />
-                        ) : (
-                          ''
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-muted)] tabular-nums">
-                        {formatHex64(ins.address, 6)}
-                      </td>
-                      <td className="hidden xl:table-cell whitespace-nowrap py-1 pr-3 text-[11px] text-[var(--text-muted)]">
-                        {hexBytes.padEnd(18, ' ')}
-                      </td>
-                      <td className="py-1 pr-2">
-                        <span className="mr-2 font-medium text-[var(--syn-instr)]">
-                          {ins.mnemonic}
-                        </span>
-                        <span className="text-[var(--text-secondary)]">{ins.operandsRaw}</span>
-                      </td>
-                      <td className="pr-2 text-right text-[11px] text-[var(--text-muted)] tabular-nums">
-                        :{ins.sourceLine}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
           )}
         </div>
       )}
 
-      {/* Memory Hex Dump + Live Heatmap + Data Inspector tab */}
+      {/* Control-Flow Graph (CFG) tab */}
+      {activeTab === 'cfg' && (
+        <CfgPanel
+          program={program}
+          coveredLines={snapshot.coveredLines}
+          branchStats={snapshot.branchStats}
+          currentRip={snapshot.regs.rip}
+          onJumpToLine={onJumpToLine}
+        />
+      )}
+
+      {/* Memory Hex Dump + Live Heatmap + Snapshot Diff + Data Inspector */}
       {activeTab === 'memory' && (
         <div className="flex flex-1 flex-col overflow-hidden">
           <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5">
@@ -441,9 +705,9 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
             </div>
           </div>
 
-          {/* Compact Heatmap Control Row */}
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-2.5 py-1 text-[10.5px]">
-            <div className="flex items-center gap-2">
+          {/* Heatmap + Memory Snapshot Diff toolbar */}
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/60 px-2.5 py-1 text-[10.5px]">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={onToggleHeatmap}
@@ -455,30 +719,65 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
                 }`}
               >
                 <Flame className={`h-3 w-3 ${heatmapEnabled ? 'text-amber-500' : ''}`} />
-                Heatmap
+                Heat
               </button>
               <button
                 type="button"
                 onClick={onResetHeatmap}
                 title="Clear recorded memory heat counts"
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+                className="inline-flex items-center gap-1 px-1 py-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
                 <RotateCcw className="h-2.5 w-2.5" />
-                Reset
               </button>
+              <span className="h-3 w-px bg-[var(--border-hairline)] mx-0.5" />
+              <button
+                type="button"
+                onClick={onSaveMemSnapshot}
+                title="Save 256-byte snapshot at current address for byte diffing"
+                className={`inline-flex items-center gap-1 border px-1.5 py-0.5 font-medium whitespace-nowrap ${
+                  hasMemSnapshot
+                    ? 'border-emerald-500/50 bg-emerald-500/15 text-[var(--text-primary)]'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]'
+                }`}
+              >
+                <Camera className="h-3 w-3 text-[var(--state-ok)]" />
+                {hasMemSnapshot
+                  ? `Diff (${diffCount})`
+                  : 'Snapshot'}
+              </button>
+              {hasMemSnapshot && (
+                <button
+                  type="button"
+                  onClick={onClearMemSnapshot}
+                  title={`Clear snapshot at ${memSnapshotAddr !== null ? formatHex64(memSnapshotAddr, 6) : ''}`}
+                  className="p-0.5 text-[var(--text-muted)] hover:text-[var(--state-err)]"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+              {snapshot.patchCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onUndoPatch}
+                  title="Undo last live memory byte patch"
+                  className="inline-flex items-center gap-1 border border-rose-500/40 bg-rose-500/12 px-1.5 py-0.5 font-mono text-[10px] text-rose-400 hover:bg-rose-500/20 whitespace-nowrap"
+                >
+                  Undo Patch ({snapshot.patchCount})
+                </button>
+              )}
             </div>
-            <div className="hidden sm:flex items-center gap-2.5 text-[10px] text-[var(--text-muted)]">
+            <div className="hidden sm:flex items-center gap-2 text-[10px] text-[var(--text-muted)]">
               <span className="inline-flex items-center gap-1">
-                <span className="inline-block h-2 w-2 bg-blue-500/60" />
-                Read
+                <span className="inline-block h-2 w-2 bg-blue-500/60" />R
               </span>
               <span className="inline-flex items-center gap-1">
-                <span className="inline-block h-2 w-2 bg-amber-500/65" />
-                Write
+                <span className="inline-block h-2 w-2 bg-amber-500/65" />W
               </span>
               <span className="inline-flex items-center gap-1">
-                <span className="inline-block h-2 w-2 bg-rose-600/70" />
-                R/W
+                <span className="inline-block h-2 w-2 bg-rose-600/70" />R/W
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="inline-block h-0.5 w-2.5 bg-emerald-400" />Δ
               </span>
             </div>
           </div>
@@ -509,29 +808,69 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
                           const isSelected = b.addr === selectedByteAddr;
                           const asciiChar =
                             b.val >= 32 && b.val <= 126 ? String.fromCharCode(b.val) : '.';
+                          const diffNote = b.changedFromSnap
+                            ? ` · Δ 0x${b.snapByte!.toString(16).padStart(2, '0')} → 0x${b.hex}`
+                            : '';
                           const title = b.heat
-                            ? `${formatHex64(b.addr, 6)} · 0x${b.hex} (${b.val}, '${asciiChar}') · R:${b.heat.reads} W:${b.heat.writes} · step #${b.heat.lastStep}`
-                            : `${formatHex64(b.addr, 6)} · 0x${b.hex} (${b.val}, '${asciiChar}')`;
+                            ? `${formatHex64(b.addr, 6)} · 0x${b.hex} (${b.val}, '${asciiChar}') · R:${b.heat.reads} W:${b.heat.writes} · step #${b.heat.lastStep}${diffNote}`
+                            : `${formatHex64(b.addr, 6)} · 0x${b.hex} (${b.val}, '${asciiChar}')${diffNote}`;
                           return (
                             <React.Fragment key={b.addr.toString()}>
                               {idx === 8 && (
                                 <span className="mx-1 text-[var(--text-muted)]">·</span>
                               )}
-                              <button
-                                type="button"
-                                onClick={() => setSelectedByteAddr(b.addr)}
-                                title={title}
-                                style={bg ? { backgroundColor: bg } : undefined}
-                                className={`px-[2.5px] text-[11px] tabular-nums transition-colors ${
-                                  isSelected
-                                    ? 'outline outline-1 outline-[var(--accent)] text-[var(--text-primary)] font-semibold'
-                                    : b.val === 0 && !bg
-                                      ? 'text-[var(--text-muted)]/70'
-                                      : 'text-[var(--text-primary)]'
-                                } hover:bg-[var(--bg-hover)]`}
-                              >
-                                {b.hex}
-                              </button>
+                              {editingByteAddr === b.addr ? (
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  maxLength={2}
+                                  value={byteDraft}
+                                  onChange={(e) => setByteDraft(e.target.value.replace(/[^0-9a-fA-F]/g, ''))}
+                                  onBlur={() => {
+                                    if (byteDraft.length > 0) {
+                                      const parsed = parseInt(byteDraft, 16);
+                                      if (!Number.isNaN(parsed)) onPatchByte(b.addr, parsed);
+                                    }
+                                    setEditingByteAddr(null);
+                                  }}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      if (byteDraft.length > 0) {
+                                        const parsed = parseInt(byteDraft, 16);
+                                        if (!Number.isNaN(parsed)) onPatchByte(b.addr, parsed);
+                                      }
+                                      setEditingByteAddr(null);
+                                    } else if (e.key === 'Escape') {
+                                      setEditingByteAddr(null);
+                                    }
+                                  }}
+                                  className="w-[22px] border border-[var(--accent)] bg-[var(--bg-terminal)] px-[1px] text-center font-mono text-[11px] text-[var(--text-primary)] outline-none"
+                                />
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedByteAddr(b.addr)}
+                                  onDoubleClick={() => {
+                                    setEditingByteAddr(b.addr);
+                                    setByteDraft(b.hex);
+                                  }}
+                                  title={`${title} · Double-click to patch byte`}
+                                  style={bg ? { backgroundColor: bg } : undefined}
+                                  className={`px-[2.5px] text-[11px] tabular-nums transition-colors ${
+                                    b.changedFromSnap
+                                      ? 'border-b-2 border-emerald-400 font-semibold text-emerald-300'
+                                      : ''
+                                  } ${
+                                    isSelected
+                                      ? 'outline outline-1 outline-[var(--accent)] text-[var(--text-primary)] font-semibold'
+                                      : b.val === 0 && !bg && !b.changedFromSnap
+                                        ? 'text-[var(--text-muted)]/70'
+                                        : 'text-[var(--text-primary)]'
+                                  } hover:bg-[var(--bg-hover)]`}
+                                >
+                                  {b.hex}
+                                </button>
+                              )}
                             </React.Fragment>
                           );
                         })}
@@ -546,13 +885,20 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
             </table>
           </div>
 
-          {/* Data Conversion Inspector strip (x64dbg / HxD style) */}
+          {/* Data Conversion Inspector strip */}
           {inspectorValues && (
             <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2.5 py-1.5 font-mono text-[10.5px]">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span className="text-[var(--syn-label)] tabular-nums">
                   {formatHex64(selectedByteAddr, 6)}
                 </span>
+                {inspectorValues.snapByte !== undefined &&
+                  inspectorValues.snapByte !== inspectorValues.u8 && (
+                    <span className="text-[var(--state-ok)] font-semibold">
+                      Δ 0x{inspectorValues.snapByte.toString(16).padStart(2, '0')}→0x
+                      {inspectorValues.u8.toString(16).padStart(2, '0')}
+                    </span>
+                  )}
                 <span className="text-[var(--text-muted)]">
                   u8:<span className="ml-1 text-[var(--text-primary)] tabular-nums">{inspectorValues.u8}</span>
                 </span>
@@ -583,57 +929,93 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
         </div>
       )}
 
-      {/* Stack tab */}
+      {/* Stack & ABI Frame Visualizer tab */}
       {activeTab === 'stack' && (
-        <div className="flex-1 overflow-auto p-2 font-mono text-[12px]">
-          {stackSlots.length === 0 ? (
-            <div className="p-3 text-xs text-[var(--text-muted)]">Stack frame is empty.</div>
-          ) : (
-            <table className="w-full border-collapse">
-              <thead>
-                <tr className="border-b border-[var(--border-hairline)] text-left text-[11px] text-[var(--text-muted)]">
-                  <th className="pb-1.5 pr-2 font-medium">Offset</th>
-                  <th className="pb-1.5 pr-2 font-medium">Address</th>
-                  <th className="pb-1.5 pr-2 font-medium">Value (qword)</th>
-                  <th className="pb-1.5 font-medium">Info</th>
-                </tr>
-              </thead>
-              <tbody>
-                {stackSlots.map((slot) => (
-                  <tr
-                    key={slot.addr.toString()}
-                    className={`border-b border-[var(--border-hairline)]/40 hover:bg-[var(--bg-hover)] ${
-                      slot.tag ? 'bg-blue-500/10' : ''
-                    }`}
-                  >
-                    <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-muted)] tabular-nums">
-                      +{slot.offset.toString().padStart(2, '0')}
-                    </td>
-                    <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-secondary)] tabular-nums">
-                      {formatHex64(slot.addr, 12)}
-                    </td>
-                    <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-primary)] tabular-nums">
-                      {formatHex64(slot.value)}
-                    </td>
-                    <td className="whitespace-nowrap py-1 text-[11px]">
-                      {slot.tag && (
-                        <span className="mr-1.5 font-semibold text-blue-500">{slot.tag}</span>
-                      )}
-                      {slot.sym ? (
-                        <span className="text-[var(--syn-label)]">&lt;{slot.sym}&gt;</span>
-                      ) : (
-                        <span className="text-[var(--text-muted)]">{slot.preview}</span>
-                      )}
-                    </td>
+        <div className="flex flex-1 flex-col overflow-hidden font-mono text-[12px]">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5 text-[10.5px]">
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setStackAbi('sysv')}
+                className={`border px-1.5 py-0.5 ${stackAbi === 'sysv' ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--text-primary)]' : 'border-[var(--border-hairline)] text-[var(--text-muted)]'}`}
+              >
+                System V (Linux/macOS)
+              </button>
+              <button
+                type="button"
+                onClick={() => setStackAbi('win64')}
+                className={`border px-1.5 py-0.5 ${stackAbi === 'win64' ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--text-primary)]' : 'border-[var(--border-hairline)] text-[var(--text-muted)]'}`}
+              >
+                Microsoft x64 (Win64)
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-x-2 text-[10px] text-[var(--text-muted)]">
+              {(stackAbi === 'sysv'
+                ? (['rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9'] as RegisterName[])
+                : (['rcx', 'rdx', 'r8', 'r9'] as RegisterName[])
+              ).map((r, idx) => (
+                <span key={r}>
+                  a{idx + 1}:<span className="ml-0.5 text-[var(--syn-reg)]">{r}</span>=
+                  <span className="text-[var(--text-primary)]">
+                    {formatHex64(snapshot.regs[r], 4).replace(/^0x0+/, '0x') || '0x0'}
+                  </span>
+                </span>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-auto p-2">
+            {stackSlots.length === 0 ? (
+              <div className="p-3 text-xs text-[var(--text-muted)]">Stack frame is empty.</div>
+            ) : (
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr className="border-b border-[var(--border-hairline)] text-left text-[11px] text-[var(--text-muted)]">
+                    <th className="pb-1.5 pr-2 font-medium">Offset</th>
+                    <th className="pb-1.5 pr-2 font-medium">Address</th>
+                    <th className="pb-1.5 pr-2 font-medium">Value (qword)</th>
+                    <th className="pb-1.5 font-medium">Frame Slot</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
+                </thead>
+                <tbody>
+                  {stackSlots.map((slot) => (
+                    <tr
+                      key={slot.addr.toString()}
+                      className={`border-b border-[var(--border-hairline)]/40 hover:bg-[var(--bg-hover)] ${
+                        slot.tag.includes('RSP') || slot.tag.includes('RBP') || slot.tag.includes('RIP')
+                          ? 'bg-blue-500/10'
+                          : ''
+                      }`}
+                    >
+                      <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-muted)] tabular-nums">
+                        +{slot.offset.toString().padStart(2, '0')}
+                      </td>
+                      <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-secondary)] tabular-nums">
+                        {formatHex64(slot.addr, 12)}
+                      </td>
+                      <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-primary)] tabular-nums">
+                        {formatHex64(slot.value)}
+                      </td>
+                      <td className="whitespace-nowrap py-1 text-[11px]">
+                        {slot.tag && (
+                          <span className="mr-1.5 font-semibold text-blue-400">{slot.tag}</span>
+                        )}
+                        {slot.sym ? (
+                          <span className="text-[var(--syn-label)]">&lt;{slot.sym}&gt;</span>
+                        ) : (
+                          <span className="text-[var(--text-muted)]">{slot.preview}</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
         </div>
       )}
 
-      {/* Trace tab: Call Stack + Hot Opcodes profiler */}
+      {/* Trace tab */}
       {activeTab === 'trace' && (
         <div className="flex-1 overflow-auto p-3 space-y-4">
           <section>
@@ -671,7 +1053,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
                       >
                         <td className="py-1 pr-2 text-[var(--text-muted)] tabular-nums">#{i}</td>
                         <td className="py-1 pr-2 text-[var(--syn-label)]">
-                          {targetSym ? `${targetSym}` : formatHex64(frame.targetAddr, 6)}
+                          {targetSym ?? formatHex64(frame.targetAddr, 6)}
                         </td>
                         <td className="py-1 pr-2 text-[var(--text-secondary)] tabular-nums">
                           {formatHex64(frame.returnAddr, 6)}
@@ -721,10 +1103,86 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
               </div>
             )}
           </section>
+          <section>
+            <div className="mb-1.5 flex items-center justify-between">
+              <h4 className="text-[11px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
+                Branch &amp; Coverage Profiler
+              </h4>
+              <span className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                {snapshot.coveredLines.length} line{snapshot.coveredLines.length === 1 ? '' : 's'} executed
+              </span>
+            </div>
+            {snapshot.branchStats.length === 0 ? (
+              <div className="border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/40 px-3 py-2 text-xs text-[var(--text-muted)]">
+                No branch instructions executed yet.
+              </div>
+            ) : (
+              <table className="w-full border-collapse font-mono text-[11px]">
+                <thead>
+                  <tr className="border-b border-[var(--border-hairline)] text-left text-[10px] text-[var(--text-muted)]">
+                    <th className="py-1 pr-2 font-medium">Line</th>
+                    <th className="py-1 pr-2 font-medium">Op</th>
+                    <th className="py-1 pr-2 font-medium">Taken</th>
+                    <th className="py-1 pr-2 font-medium">Fall</th>
+                    <th className="py-1 font-medium">Ratio</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {snapshot.branchStats.map((st) => {
+                    const total = st.taken + st.notTaken;
+                    const pct = total > 0 ? Math.round((st.taken / total) * 100) : 0;
+                    return (
+                      <tr
+                        key={st.address.toString()}
+                        onClick={() => onJumpToLine(st.line)}
+                        className="cursor-pointer border-b border-[var(--border-hairline)]/40 hover:bg-[var(--bg-hover)]"
+                      >
+                        <td className="py-1 pr-2 text-[var(--text-muted)]">:{st.line}</td>
+                        <td className="py-1 pr-2 text-[var(--syn-instr)]">{st.mnemonic}</td>
+                        <td className="py-1 pr-2 text-emerald-400 tabular-nums">{st.taken}</td>
+                        <td className="py-1 pr-2 text-rose-400 tabular-nums">{st.notTaken}</td>
+                        <td className="py-1 w-28">
+                          <div className="flex items-center gap-1.5">
+                            <div className="h-1.5 flex-1 bg-rose-500/35">
+                              <div className="h-full bg-emerald-400" style={{ width: `${pct}%` }} />
+                            </div>
+                            <span className="w-8 text-right text-[10px] text-[var(--text-muted)] tabular-nums">
+                              {pct}%
+                            </span>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </section>
         </div>
       )}
 
-      {/* Macros tab: NASM Preprocessor Expanded Output */}
+      {/* Virtual Filesystem (VFS) tab */}
+      {activeTab === 'vfs' && (
+        <VfsPanel
+          files={vfsFiles}
+          onChangeFiles={onChangeVfsFiles}
+          openFds={snapshot.openFds}
+          heapBreak={snapshot.heapBreak}
+          onSyncFromRuntime={onSyncVfsFromRuntime}
+        />
+      )}
+
+      {/* Inline Test Runner tab */}
+      {activeTab === 'tests' && (
+        <TestsPanel
+          tests={tests}
+          results={testResults}
+          onChangeTests={onChangeTests}
+          onRunTests={onRunTests}
+        />
+      )}
+
+      {/* Macros tab */}
       {activeTab === 'macros' && (
         <div className="flex flex-1 flex-col overflow-hidden">
           <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
@@ -774,7 +1232,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
         </div>
       )}
 
-      {/* ELF64 Inspector & Drag-and-Drop Loader tab */}
+      {/* ELF64 tab */}
       {activeTab === 'elf' && (
         <div
           onDragOver={(e) => {

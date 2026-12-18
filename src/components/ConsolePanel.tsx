@@ -14,6 +14,7 @@ interface ConsolePanelProps {
   onClearOutput: () => void;
   gdbLog: string[];
   onRunGdbCommand: (cmd: string) => void;
+  onJumpToLine?: (line: number) => void;
 }
 
 export const ConsolePanel: React.FC<ConsolePanelProps> = ({
@@ -26,6 +27,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
   onClearOutput,
   gdbLog,
   onRunGdbCommand,
+  onJumpToLine,
 }) => {
   const [stdinDraft, setStdinDraft] = useState(stdinQueue);
   const [gdbDraft, setGdbDraft] = useState('');
@@ -70,7 +72,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
                 activeTab === t.id
                   ? 'border-[var(--accent)] text-[var(--text-primary)]'
                   : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-              }`}
+              } ${t.id === 'problems' && errorCount > 0 ? '!text-[var(--state-err)]' : ''}`}
             >
               {t.label}
             </button>
@@ -86,6 +88,14 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
           {snapshot.status === 'waiting_input' && (
             <span className="font-mono text-[var(--state-warn)] whitespace-nowrap">
               waiting stdin
+            </span>
+          )}
+          {snapshot.lastBreakpointNote && snapshot.status === 'paused' && (
+            <span
+              className="hidden sm:inline max-w-[260px] truncate font-mono text-[var(--state-warn)]"
+              title={snapshot.lastBreakpointNote}
+            >
+              {snapshot.lastBreakpointNote}
             </span>
           )}
           {activeTab === 'output' && (
@@ -148,7 +158,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
               type="text"
               value={gdbDraft}
               onChange={(e) => setGdbDraft(e.target.value)}
-              placeholder="help · info reg · x/16bx 0x402000 · set $rax = 42 · b 12 · si · sb"
+              placeholder="help · info reg · x/16bx 0x402000 · b 16 if rdi == 3 · si · sb · sf"
               aria-label="GDB command prompt"
               className="flex-1 bg-transparent font-mono text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
@@ -161,17 +171,23 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
           ) : (
             <div className="space-y-1">
               {diagnostics.map((d, i) => (
-                <div
+                <button
                   key={i}
-                  className={`flex items-start gap-2 px-2 py-1.5 ${
+                  type="button"
+                  onClick={() => onJumpToLine?.(d.line)}
+                  title="Click to jump to this line"
+                  className={`flex w-full items-start gap-2 px-2 py-1.5 text-left transition-colors ${
                     d.severity === 'error'
-                      ? 'bg-red-500/10 text-[var(--state-err)]'
-                      : 'bg-amber-500/10 text-[var(--state-warn)]'
+                      ? 'bg-red-500/12 text-[var(--state-err)] hover:bg-red-500/20'
+                      : 'bg-amber-500/10 text-[var(--state-warn)] hover:bg-amber-500/18'
                   }`}
                 >
+                  <span className="shrink-0 font-semibold uppercase text-[10px] mt-[1px]">
+                    {d.severity}
+                  </span>
                   <span className="shrink-0 font-semibold tabular-nums">Line {d.line}:</span>
-                  <span>{d.message}</span>
-                </div>
+                  <span className="flex-1">{d.message}</span>
+                </button>
               ))}
             </div>
           )}

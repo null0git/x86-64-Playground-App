@@ -39,6 +39,8 @@ export const GP_REGISTERS: RegisterName[] = [
   'rip',
 ];
 
+export const XMM_COUNT = 16;
+
 export interface CPUFlags {
   cf: boolean;
   pf: boolean;
@@ -51,7 +53,7 @@ export interface CPUFlags {
 
 export interface Operand {
   kind: 'reg' | 'imm' | 'mem' | 'label';
-  size?: 8 | 16 | 32 | 64;
+  size?: 8 | 16 | 32 | 64 | 128 | 256;
   reg?: string;
   imm?: bigint;
   label?: string;
@@ -64,10 +66,13 @@ export interface Operand {
   ripRelative?: boolean;
 }
 
+export type RepPrefix = 'rep' | 'repe' | 'repz' | 'repne' | 'repnz';
+
 export interface AssembledInstruction {
   address: bigint;
   bytes: Uint8Array;
   mnemonic: string;
+  repPrefix?: RepPrefix;
   operandsRaw: string;
   operands: Operand[];
   sourceLine: number; // 1-based line number in editor
@@ -111,6 +116,56 @@ export interface CallFrame {
   spAtCall: bigint;
 }
 
+export interface WatchItem {
+  id: string;
+  expr: string;
+}
+
+export interface MemoryWatchpoint {
+  id: string;
+  addrExpr: string;
+  size: number;
+  mode: 'r' | 'w' | 'rw';
+  enabled: boolean;
+}
+
+export interface VfsFile {
+  path: string;
+  content: string;
+}
+
+export interface OpenFdInfo {
+  fd: number;
+  path: string;
+  offset: number;
+}
+
+export interface BranchStat {
+  address: bigint;
+  line: number;
+  mnemonic: string;
+  target: bigint | null;
+  taken: number;
+  notTaken: number;
+}
+
+export interface TestCase {
+  id: string;
+  name: string;
+  args?: string;
+  stdin?: string;
+  expectedStdout?: string;
+  expectedExitCode?: number | null;
+  expectedReg?: { reg: string; value: string };
+}
+
+export interface TestResult {
+  id: string;
+  name: string;
+  passed: boolean;
+  details: string[];
+}
+
 export type RunStatus =
   | 'idle'
   | 'ready'
@@ -123,23 +178,36 @@ export type RunStatus =
 export interface CPUSnapshot {
   regs: Record<RegisterName, bigint>;
   prevRegs: Record<RegisterName, bigint>;
+  xmm: [bigint, bigint][];
+  prevXmm: [bigint, bigint][];
+  ymmHi: [bigint, bigint][];
   flags: CPUFlags;
   prevFlags: CPUFlags;
   rflagsValue: bigint;
   status: RunStatus;
   exitCode: number | null;
   lastError: string | null;
+  lastBreakpointNote: string | null;
+  lastWatchpointHit: string | null;
   instructionsExecuted: number;
   syscallsExecuted: number;
   currentLine: number | null;
   memorySize: number;
+  heapBreak: bigint;
+  openFds: OpenFdInfo[];
   stackTop: bigint;
   stackBase: bigint;
   stdout: string;
   canStepBack: boolean;
+  canStepForward: boolean;
   historyDepth: number;
+  historyIndex: number;
+  historyTotal: number;
   callStack: CallFrame[];
   hotOpcodes: [string, number][];
+  coveredLines: number[];
+  branchStats: BranchStat[];
+  patchCount: number;
 }
 
 export interface ElfSectionInfo {
@@ -187,6 +255,7 @@ export interface WorkspaceTab {
   code: string;
   args: string;
   dirty?: boolean;
+  tests?: TestCase[];
 }
 
 export interface ExampleProgram {

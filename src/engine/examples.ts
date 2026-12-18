@@ -388,4 +388,123 @@ _start:
     syscall
 `,
   },
+  {
+    id: 'simd-strings',
+    title: 'SSE/SIMD, REP Strings & Bit Ops',
+    category: 'Advanced',
+    dialect: 'nasm',
+    args: '',
+    description: 'Demonstrates 128-bit SSE packed float ops (movaps, addps, pxor), rep movsb/stosb, bswap, popcnt, and cmpxchg.',
+    code: `section .data
+    vec_a   dd 0x3f800000, 0x40000000, 0x40400000, 0x40800000 ; 1.0, 2.0, 3.0, 4.0
+    vec_b   dd 0x41200000, 0x41a00000, 0x41f00000, 0x42200000 ; 10.0, 20.0, 30.0, 40.0
+    src_msg db "Copied via REP!", 10
+    src_len equ $ - src_msg
+    dst_buf db "________________"
+
+section .text
+    global _start
+
+_start:
+    ; 1) SSE2 packed 4x float32 vector addition
+    movaps  xmm0, [rel vec_a]
+    movaps  xmm1, [rel vec_b]
+    addps   xmm0, xmm1          ; xmm0 = [11.0, 22.0, 33.0, 44.0]
+    pxor    xmm2, xmm2          ; zero xmm2
+
+    ; 2) Copy string using REP MOVSB
+    cld
+    lea     rsi, [rel src_msg]
+    lea     rdi, [rel dst_buf]
+    mov     rcx, src_len
+    rep movsb
+
+    ; Print copied buffer
+    mov     rax, 1
+    mov     rdi, 1
+    lea     rsi, [rel dst_buf]
+    mov     rdx, src_len
+    syscall
+
+    ; 3) Bit manipulation: BSWAP, POPCNT, CMPXCHG
+    mov     rax, 0x11223344
+    bswap   eax                 ; eax = 0x44332211
+    mov     rbx, 0x0f0f
+    popcnt  r8, rbx             ; r8 = 8 set bits
+    mov     rax, 42
+    mov     r9, 42
+    mov     r10, 99
+    cmpxchg r9, r10             ; r9 becomes 99, ZF=1
+
+    ; Exit with popcnt result (8)
+    mov     rdi, r8
+    mov     rax, 60
+    syscall
+`,
+  },
+  {
+    id: 'vfs-avx2',
+    title: 'VFS File I/O, mmap & AVX2',
+    category: 'Advanced',
+    dialect: 'nasm',
+    args: '',
+    description: 'Opens /notes.txt from the in-memory VFS, allocates a page with mmap, runs AVX2 vaddps + comisd + sqrtps.',
+    code: `section .data
+    path    db "/notes.txt", 0
+    vec_x   dd 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0
+    vec_y   dd 4.0, 9.0, 16.0, 25.0, 1.0, 1.0, 1.0, 1.0
+
+section .bss
+    io_buf  resb 64
+
+section .text
+global _start
+
+_start:
+    ; 1) Open /notes.txt (sys_open = 2, O_RDONLY = 0)
+    mov     rax, 2
+    lea     rdi, [rel path]
+    xor     rsi, rsi
+    syscall
+    mov     r12, rax            ; save fd
+
+    ; Read file into io_buf & print to stdout
+    mov     rax, 0
+    mov     rdi, r12
+    lea     rsi, [rel io_buf]
+    mov     rdx, 64
+    syscall
+    mov     rdx, rax
+    mov     rax, 1
+    mov     rdi, 1
+    lea     rsi, [rel io_buf]
+    syscall
+
+    ; Close fd
+    mov     rax, 3
+    mov     rdi, r12
+    syscall
+
+    ; 2) Dynamic page via sys_mmap (9)
+    mov     rax, 9
+    xor     rdi, rdi
+    mov     rsi, 4096
+    syscall
+    mov     r13, rax
+
+    ; 3) AVX2 256-bit add + float conversion & sqrt
+    vmovaps ymm0, [rel vec_x]
+    vmovaps ymm1, [rel vec_y]
+    vaddps  ymm2, ymm0, ymm1    ; 8x float32 sum
+    sqrtps  xmm3, xmm1          ; [2, 3, 4, 5]
+    mov     rax, 16
+    cvtsi2sd xmm4, rax
+    sqrtsd  xmm5, xmm4          ; 4.0
+    cvttsd2si rdi, xmm5         ; rdi = 4
+    comisd  xmm5, xmm4          ; CF=1 (4.0 < 16.0)
+
+    mov     rax, 60
+    syscall
+`,
+  },
 ];
