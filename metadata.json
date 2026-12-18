@@ -1,0 +1,6 @@
+{
+  "name": "x86-64 Playground Desktop",
+  "description": "Offline-first x86-64 Assembly IDE, assembler, ELF64 inspector, and step-by-step Linux syscall debugger packaged as an installable PWA and cross-platform Tauri desktop app.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

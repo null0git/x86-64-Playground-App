@@ -1,0 +1,182 @@
+import React, { useState } from 'react';
+import { Trash2, Send } from 'lucide-react';
+import { CPUSnapshot, Diagnostic } from '../engine/types';
+
+export type ConsoleTab = 'output' | 'gdb' | 'problems';
+
+interface ConsolePanelProps {
+  activeTab: ConsoleTab;
+  onTabChange: (tab: ConsoleTab) => void;
+  snapshot: CPUSnapshot;
+  diagnostics: Diagnostic[];
+  stdinQueue: string;
+  onSendStdin: (text: string) => void;
+  onClearOutput: () => void;
+  gdbLog: string[];
+  onRunGdbCommand: (cmd: string) => void;
+}
+
+export const ConsolePanel: React.FC<ConsolePanelProps> = ({
+  activeTab,
+  onTabChange,
+  snapshot,
+  diagnostics,
+  stdinQueue,
+  onSendStdin,
+  onClearOutput,
+  gdbLog,
+  onRunGdbCommand,
+}) => {
+  const [stdinDraft, setStdinDraft] = useState(stdinQueue);
+  const [gdbDraft, setGdbDraft] = useState('');
+
+  const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
+  const warnCount = diagnostics.filter((d) => d.severity === 'warning').length;
+
+  const submitStdin = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!stdinDraft) return;
+    onSendStdin(stdinDraft.endsWith('\n') ? stdinDraft : stdinDraft + '\n');
+    setStdinDraft('');
+  };
+
+  const submitGdb = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cmd = gdbDraft.trim();
+    if (!cmd) return;
+    onRunGdbCommand(cmd);
+    setGdbDraft('');
+  };
+
+  return (
+    <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
+      {/* Header */}
+      <div className="flex h-8 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-2">
+        <div className="flex items-center gap-0.5">
+          {([
+            { id: 'output', label: 'Terminal' },
+            { id: 'gdb', label: 'GDB' },
+            {
+              id: 'problems',
+              label:
+                errorCount + warnCount > 0 ? `Errors (${errorCount + warnCount})` : 'Errors',
+            },
+          ] as { id: ConsoleTab; label: string }[]).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => onTabChange(t.id)}
+              className={`border-b-2 px-2.5 py-1 text-[11px] font-semibold uppercase tracking-wide transition-colors whitespace-nowrap ${
+                activeTab === t.id
+                  ? 'border-[var(--accent)] text-[var(--text-primary)]'
+                  : 'border-transparent text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-2.5 pr-1 text-[11px] text-[var(--text-muted)]">
+          {snapshot.status === 'exited' && snapshot.exitCode !== null && (
+            <span className="font-mono text-[var(--state-ok)] tabular-nums whitespace-nowrap">
+              exit({snapshot.exitCode})
+            </span>
+          )}
+          {snapshot.status === 'waiting_input' && (
+            <span className="font-mono text-[var(--state-warn)] whitespace-nowrap">
+              waiting stdin
+            </span>
+          )}
+          {activeTab === 'output' && (
+            <button
+              type="button"
+              onClick={onClearOutput}
+              title="Clear console output"
+              className="p-1 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Body */}
+      {activeTab === 'output' ? (
+        <div className="flex flex-1 flex-col overflow-hidden bg-[var(--bg-terminal)]">
+          <pre className="flex-1 overflow-auto p-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
+            {snapshot.stdout || <span className="text-[var(--text-muted)]">$ stdout</span>}
+            {snapshot.lastError && (
+              <span className="mt-2 block text-[var(--state-err)]">{snapshot.lastError}</span>
+            )}
+          </pre>
+
+          <form
+            onSubmit={submitStdin}
+            className="flex shrink-0 items-center gap-2 border-t border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5"
+          >
+            <span className="font-mono text-[11px] text-[var(--text-muted)] whitespace-nowrap">
+              stdin
+            </span>
+            <input
+              type="text"
+              value={stdinDraft}
+              onChange={(e) => setStdinDraft(e.target.value)}
+              placeholder="Send input for sys_read (fd 0)..."
+              className="flex-1 bg-transparent font-mono text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] whitespace-nowrap"
+            >
+              <Send className="h-3 w-3" />
+              Send
+            </button>
+          </form>
+        </div>
+      ) : activeTab === 'gdb' ? (
+        <div className="flex flex-1 flex-col overflow-hidden bg-[var(--bg-terminal)]">
+          <pre className="flex-1 overflow-auto p-2.5 font-mono text-[11.5px] leading-[18px] text-[var(--text-secondary)] whitespace-pre-wrap">
+            {gdbLog.join('\n')}
+          </pre>
+          <form
+            onSubmit={submitGdb}
+            className="flex shrink-0 items-center gap-1.5 border-t border-[var(--border-hairline)] bg-[var(--bg-elevated)]/70 px-2.5 py-1.5 font-mono text-xs"
+          >
+            <span className="shrink-0 font-semibold text-[var(--syn-label)]">(gdb)</span>
+            <input
+              type="text"
+              value={gdbDraft}
+              onChange={(e) => setGdbDraft(e.target.value)}
+              placeholder="help · info reg · x/16bx 0x402000 · set $rax = 42 · b 12 · si · sb"
+              aria-label="GDB command prompt"
+              className="flex-1 bg-transparent font-mono text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
+            />
+          </form>
+        </div>
+      ) : (
+        <div className="flex-1 overflow-auto p-2 font-mono text-xs">
+          {diagnostics.length === 0 ? (
+            <div className="p-2 text-[var(--text-muted)]">No errors or warnings.</div>
+          ) : (
+            <div className="space-y-1">
+              {diagnostics.map((d, i) => (
+                <div
+                  key={i}
+                  className={`flex items-start gap-2 px-2 py-1.5 ${
+                    d.severity === 'error'
+                      ? 'bg-red-500/10 text-[var(--state-err)]'
+                      : 'bg-amber-500/10 text-[var(--state-warn)]'
+                  }`}
+                >
+                  <span className="shrink-0 font-semibold tabular-nums">Line {d.line}:</span>
+                  <span>{d.message}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,379 @@
+name: Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version override (e.g. 1.0.0). Defaults to tauri.conf.json.'
+        required: false
+        type: string
+      targets:
+        description: 'Desktop platforms to build'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - windows
+          - macos
+          - linux
+      publish_release:
+        description: 'Publish artifacts to a GitHub Release'
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: 'Create GitHub Release as draft'
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: 'Mark GitHub Release as prerelease'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  APP_NAME: x86-64 Playground
+  NODE_VERSION: '22'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare & Validate Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version & build matrix
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VERSION="${GITHUB_REF_NAME#v}"
+            TAG_NAME="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            RAW_VERSION="${INPUT_VERSION#v}"
+            TAG_NAME="v${RAW_VERSION}"
+          else
+            RAW_VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+            TAG_NAME="v${RAW_VERSION}"
+          fi
+
+          if ! [[ "${RAW_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid semver version '${RAW_VERSION}'. Expected e.g. 1.0.0 or 1.2.0-beta.1"
+            exit 1
+          fi
+
+          IS_PRE="false"
+          if [[ "${INPUT_PRERELEASE}" == "true" ]] || [[ "${RAW_VERSION}" == *-* ]]; then
+            IS_PRE="true"
+          fi
+
+          SELECTED="${INPUT_TARGETS:-all}"
+          ALL_TARGETS='[
+            {"id":"windows-x64","label":"Windows (x64 NSIS + MSI)","os":"windows-latest","rust_targets":"","tauri_args":"--bundles nsis,msi","bundle_root":"src-tauri/target/release/bundle"},
+            {"id":"macos-universal","label":"macOS (Universal DMG + App)","os":"macos-latest","rust_targets":"aarch64-apple-darwin,x86_64-apple-darwin","tauri_args":"--target universal-apple-darwin --bundles dmg,app","bundle_root":"src-tauri/target/universal-apple-darwin/release/bundle"},
+            {"id":"linux-x64","label":"Linux (AppImage + DEB + RPM)","os":"ubuntu-22.04","rust_targets":"","tauri_args":"--bundles appimage,deb,rpm","bundle_root":"src-tauri/target/release/bundle"}
+          ]'
+
+          MATRIX="$(jq -c --arg sel "${SELECTED}" '
+            if $sel == "windows" then map(select(.id == "windows-x64"))
+            elif $sel == "macos" then map(select(.id == "macos-universal"))
+            elif $sel == "linux" then map(select(.id == "linux-x64"))
+            else .
+            end
+          ' <<< "${ALL_TARGETS}")"
+
+          echo "version=${RAW_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
+          echo "matrix=${MATRIX}" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### Release Plan"
+            echo "- **Tag:** \`${TAG_NAME}\`"
+            echo "- **Version:** \`${RAW_VERSION}\`"
+            echo "- **Prerelease:** \`${IS_PRE}\`"
+            echo "- **Targets:** \`${SELECTED}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup Bun (when bun.lock is present)
+        if: hashFiles('bun.lock', 'bun.lockb') != ''
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache package manager store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.bun/install/cache
+          key: js-deps-${{ runner.os }}-${{ hashFiles('package-lock.json', 'bun.lock', 'bun.lockb', 'package.json') }}
+          restore-keys: |
+            js-deps-${{ runner.os }}-
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --prefer-offline --no-audit --no-fund
+          elif [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Typecheck & verify production bundle
+        shell: bash
+        run: |
+          npm run lint
+          npm run build
+
+  build:
+    name: Build ${{ matrix.label }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Setup Bun (when bun.lock is present)
+        if: hashFiles('bun.lock', 'bun.lockb') != ''
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Cache Cargo & Tauri build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: tauri-${{ matrix.id }}
+
+      - name: Install Linux packaging dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libxdo-dev \
+            libfuse2 \
+            patchelf \
+            rpm \
+            xdg-utils \
+            build-essential \
+            curl \
+            wget \
+            file \
+            pkg-config
+
+      - name: Cache frontend package store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            ~/.bun/install/cache
+          key: js-deps-${{ runner.os }}-${{ hashFiles('package-lock.json', 'bun.lock', 'bun.lockb', 'package.json') }}
+          restore-keys: |
+            js-deps-${{ runner.os }}-
+
+      - name: Install frontend dependencies
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --prefer-offline --no-audit --no-fund
+          elif [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Synchronize release version in Tauri & Cargo manifests
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const v = process.env.RELEASE_VERSION;
+
+          const confPath = 'src-tauri/tauri.conf.json';
+          const conf = JSON.parse(fs.readFileSync(confPath, 'utf8'));
+          conf.version = v;
+          fs.writeFileSync(confPath, JSON.stringify(conf, null, 2) + '\n');
+
+          const cargoPath = 'src-tauri/Cargo.toml';
+          const cargo = fs.readFileSync(cargoPath, 'utf8')
+            .replace(/^version\s*=\s*"[^"]+"/m, `version = "${v}"`);
+          fs.writeFileSync(cargoPath, cargo);
+          EOF
+
+      - name: Build native installer bundles
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          # Optional signing / notarization secrets (skipped automatically when unset)
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          npx --yes @tauri-apps/cli@2 build ${{ matrix.tauri_args }}
+
+      - name: Collect installers & compute metadata
+        shell: bash
+        env:
+          BUNDLE_ROOT: ${{ matrix.bundle_root }}
+          TARGET_ID: ${{ matrix.id }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          shopt -s nullglob
+          for file in \
+            "${BUNDLE_ROOT}/nsis/"*.exe \
+            "${BUNDLE_ROOT}/nsis/"*.sig \
+            "${BUNDLE_ROOT}/msi/"*.msi \
+            "${BUNDLE_ROOT}/msi/"*.sig \
+            "${BUNDLE_ROOT}/dmg/"*.dmg \
+            "${BUNDLE_ROOT}/appimage/"*.AppImage \
+            "${BUNDLE_ROOT}/appimage/"*.sig \
+            "${BUNDLE_ROOT}/deb/"*.deb \
+            "${BUNDLE_ROOT}/rpm/"*.rpm; do
+            cp "${file}" release-assets/
+          done
+
+          # Archive macOS .app bundle so it can be attached as a single release asset
+          if [ -d "${BUNDLE_ROOT}/macos" ]; then
+            for app in "${BUNDLE_ROOT}/macos/"*.app; do
+              app_base="$(basename "${app}" .app)"
+              archive_name="${app_base}_${RELEASE_VERSION}_universal-macos.app.tar.gz"
+              tar -czf "release-assets/${archive_name}" -C "${BUNDLE_ROOT}/macos" "$(basename "${app}")"
+            done
+          fi
+
+          if [ -z "$(ls -A release-assets)" ]; then
+            echo "::error::No installer artifacts found under ${BUNDLE_ROOT}"
+            exit 1
+          fi
+
+          {
+            echo "### Built Artifacts — ${TARGET_ID}"
+            echo "| File | Size |"
+            echo "| --- | --- |"
+            for f in release-assets/*; do
+              size="$(du -h "${f}" | cut -f1)"
+              echo "| \`$(basename "${f}")\` | ${size} |"
+            done
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload platform installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.id }}
+          path: release-assets/*
+          retention-days: 30
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    if: github.event_name == 'push' || inputs.publish_release == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          path: dist-release
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist-release
+          sha256sum * > SHA256SUMS.txt
+          {
+            echo "### Release Checksums (\`SHA256SUMS.txt\`)"
+            echo '```text'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Create / update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: '${{ env.APP_NAME }} ${{ needs.prepare.outputs.tag }}'
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist-release/*
+          body: |
+            Offline desktop installers for **${{ env.APP_NAME }}** (Windows, macOS Universal, Linux).
+            All assets are self-contained — no internet connection required at runtime.
+
+            Verify integrity with `sha256sum -c SHA256SUMS.txt` (Linux/macOS) or `Get-FileHash` (Windows PowerShell).
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,827 @@
+import {
+  AssembledInstruction,
+  AssemblerDialect,
+  CompiledProgram,
+  Diagnostic,
+  Operand,
+} from './types';
+import { buildElf64Binary } from './elf';
+import { preprocessAssembly } from './preprocessor';
+
+export const TEXT_BASE = 0x401000n;
+export const DATA_BASE = 0x402000n;
+export const BSS_BASE = 0x403000n;
+
+const REG_ALIASES = new Set([
+  'rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi', 'rbp', 'rsp',
+  'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15', 'rip',
+  'eax', 'ebx', 'ecx', 'edx', 'esi', 'edi', 'ebp', 'esp',
+  'r8d', 'r9d', 'r10d', 'r11d', 'r12d', 'r13d', 'r14d', 'r15d',
+  'ax', 'bx', 'cx', 'dx', 'si', 'di', 'bp', 'sp',
+  'r8w', 'r9w', 'r10w', 'r11w', 'r12w', 'r13w', 'r14w', 'r15w',
+  'al', 'bl', 'cl', 'dl', 'ah', 'bh', 'ch', 'dh', 'sil', 'dil', 'bpl', 'spl',
+  'r8b', 'r9b', 'r10b', 'r11b', 'r12b', 'r13b', 'r14b', 'r15b',
+]);
+
+export function getRegSize(reg: string): 8 | 16 | 32 | 64 {
+  const r = reg.toLowerCase();
+  if (['al', 'bl', 'cl', 'dl', 'ah', 'bh', 'ch', 'dh', 'sil', 'dil', 'bpl', 'spl'].includes(r) || /^r([89]|1[0-5])b$/.test(r)) {
+    return 8;
+  }
+  if (['ax', 'bx', 'cx', 'dx', 'si', 'di', 'bp', 'sp'].includes(r) || /^r([89]|1[0-5])w$/.test(r)) {
+    return 16;
+  }
+  if (['eax', 'ebx', 'ecx', 'edx', 'esi', 'edi', 'ebp', 'esp'].includes(r) || /^r([89]|1[0-5])d$/.test(r)) {
+    return 32;
+  }
+  return 64;
+}
+
+function stripComment(line: string, dialect: AssemblerDialect): string {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '\\' && (inSingle || inDouble)) {
+      i++;
+      continue;
+    }
+    if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (!inSingle && !inDouble) {
+      if (ch === ';') return line.slice(0, i);
+      if ((dialect === 'gas-att' || dialect === 'gas-intel') && ch === '#') {
+        return line.slice(0, i);
+      }
+      if (ch === '/' && line[i + 1] === '/') return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function splitTopLevelCommas(str: string): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  let depth = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (ch === '\\' && (inSingle || inDouble) && i + 1 < str.length) {
+      cur += ch + str[++i];
+      continue;
+    }
+    if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (!inSingle && !inDouble) {
+      if (ch === '[' || ch === '(') depth++;
+      else if (ch === ']' || ch === ')') depth = Math.max(0, depth - 1);
+      else if (ch === ',' && depth === 0) {
+        parts.push(cur.trim());
+        cur = '';
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (cur.trim().length > 0) parts.push(cur.trim());
+  return parts;
+}
+
+function decodeEscapedString(s: string): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < s.length) {
+      const nxt = s[++i];
+      if (nxt === 'n') out.push(10);
+      else if (nxt === 'r') out.push(13);
+      else if (nxt === 't') out.push(9);
+      else if (nxt === '0') out.push(0);
+      else if (nxt === '\\') out.push(92);
+      else if (nxt === '"') out.push(34);
+      else if (nxt === "'") out.push(39);
+      else if (nxt === 'x' && i + 2 < s.length) {
+        const hex = parseInt(s.slice(i + 1, i + 3), 16);
+        if (!Number.isNaN(hex)) {
+          out.push(hex);
+          i += 2;
+        }
+      } else {
+        out.push(nxt.charCodeAt(0));
+      }
+    } else {
+      out.push(ch.charCodeAt(0));
+    }
+  }
+  return out;
+}
+
+function parseIntLiteral(token: string): bigint | null {
+  const t = token.trim().replace(/_/g, '');
+  if (/^-?0x[0-9a-f]+$/i.test(t)) return BigInt(t);
+  if (/^-?[0-9a-f]+h$/i.test(t)) {
+    const neg = t.startsWith('-');
+    const body = t.replace(/^-/, '').slice(0, -1);
+    return neg ? -BigInt('0x' + body) : BigInt('0x' + body);
+  }
+  if (/^-?0b[01]+$/i.test(t)) return BigInt(t);
+  if (/^-?[01]+b$/i.test(t)) {
+    const neg = t.startsWith('-');
+    const body = t.replace(/^-/, '').slice(0, -1);
+    return neg ? -BigInt('0b' + body) : BigInt('0b' + body);
+  }
+  if (/^-?\d+$/.test(t)) return BigInt(t);
+  if (/^'.'$/.test(t)) return BigInt(t.charCodeAt(1));
+  return null;
+}
+
+function evalSimpleExpr(
+  expr: string,
+  symbols: Map<string, bigint>,
+  dollarValue?: bigint,
+): bigint | null {
+  const trimmed = expr.trim();
+  if (!trimmed) return null;
+
+  // Tokenize +, -, *
+  const tokens: string[] = [];
+  let buf = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const c = trimmed[i];
+    if ((c === '+' || c === '-' || c === '*') && buf.trim() !== '') {
+      tokens.push(buf.trim());
+      tokens.push(c);
+      buf = '';
+    } else {
+      buf += c;
+    }
+  }
+  if (buf.trim() !== '') tokens.push(buf.trim());
+
+  const valOf = (tok: string): bigint | null => {
+    if (tok === '$') return dollarValue ?? null;
+    const num = parseIntLiteral(tok);
+    if (num !== null) return num;
+    if (symbols.has(tok)) return symbols.get(tok)!;
+    return null;
+  };
+
+  if (tokens.length === 0) return null;
+  let acc = valOf(tokens[0]);
+  if (acc === null) return null;
+
+  for (let i = 1; i + 1 < tokens.length; i += 2) {
+    const op = tokens[i];
+    const rhs = valOf(tokens[i + 1]);
+    if (rhs === null) return null;
+    if (op === '+') acc += rhs;
+    else if (op === '-') acc -= rhs;
+    else if (op === '*') acc *= rhs;
+    else return null;
+  }
+  return acc;
+}
+
+function parseDataItems(
+  rawArgs: string,
+  unitSize: 1 | 2 | 4 | 8,
+  symbols: Map<string, bigint>,
+): number[] {
+  const bytes: number[] = [];
+  const parts = splitTopLevelCommas(rawArgs);
+  for (const part of parts) {
+    if ((part.startsWith('"') && part.endsWith('"')) || (part.startsWith("'") && part.endsWith("'"))) {
+      const inner = part.slice(1, -1);
+      bytes.push(...decodeEscapedString(inner));
+    } else {
+      const val = evalSimpleExpr(part, symbols) ?? 0n;
+      let tmp = BigInt.asUintN(unitSize * 8, val);
+      for (let b = 0; b < unitSize; b++) {
+        bytes.push(Number(tmp & 0xffn));
+        tmp >>= 8n;
+      }
+    }
+  }
+  return bytes;
+}
+
+function parseAttOperand(raw: string, symbols: Map<string, bigint>): Operand {
+  const s = raw.trim();
+  if (s.startsWith('%')) {
+    const reg = s.slice(1).toLowerCase();
+    return { kind: 'reg', reg, size: getRegSize(reg) };
+  }
+  if (s.startsWith('$')) {
+    const expr = s.slice(1).trim();
+    const val = evalSimpleExpr(expr, symbols);
+    if (val !== null) return { kind: 'imm', imm: val };
+    return { kind: 'label', label: expr };
+  }
+  // AT&T memory: disp(base, index, scale) or label(%rip)
+  const memMatch = s.match(/^([^(]*)\(([^)]+)\)$/);
+  if (memMatch) {
+    const dispRaw = memMatch[1].trim();
+    const inner = memMatch[2].split(',').map((p) => p.trim());
+    const baseRaw = inner[0]?.replace(/^%/, '').toLowerCase() || undefined;
+    const indexRaw = inner[1]?.replace(/^%/, '').toLowerCase() || undefined;
+    const scaleRaw = inner[2] ? parseInt(inner[2], 10) : 1;
+
+    if (baseRaw === 'rip') {
+      return {
+        kind: 'mem',
+        ripRelative: true,
+        memLabel: dispRaw || undefined,
+        disp: 0n,
+      };
+    }
+
+    const dispNum = dispRaw ? evalSimpleExpr(dispRaw, symbols) : 0n;
+    return {
+      kind: 'mem',
+      base: baseRaw,
+      index: indexRaw,
+      scale: Number.isNaN(scaleRaw) ? 1 : scaleRaw,
+      disp: dispNum ?? 0n,
+      memLabel: dispNum === null && dispRaw ? dispRaw : undefined,
+    };
+  }
+  if (symbols.has(s)) {
+    return { kind: 'label', label: s };
+  }
+  const imm = evalSimpleExpr(s, symbols);
+  if (imm !== null) return { kind: 'imm', imm };
+  return { kind: 'label', label: s };
+}
+
+function parseIntelOperand(raw: string, symbols: Map<string, bigint>): Operand {
+  let s = raw.trim();
+  let explicitSize: 8 | 16 | 32 | 64 | undefined;
+
+  const sizeMatch = s.match(/^(byte|word|dword|qword)\s+(?:ptr\s+)?(.+)$/i);
+  if (sizeMatch) {
+    const kw = sizeMatch[1].toLowerCase();
+    explicitSize = kw === 'byte' ? 8 : kw === 'word' ? 16 : kw === 'dword' ? 32 : 64;
+    s = sizeMatch[2].trim();
+  }
+
+  // Handle "offset label"
+  if (/^offset\s+/i.test(s)) {
+    const lbl = s.replace(/^offset\s+/i, '').trim();
+    return { kind: 'label', label: lbl, size: 64 };
+  }
+
+  // Memory expression [...]
+  if (s.startsWith('[') && s.endsWith(']')) {
+    let inner = s.slice(1, -1).trim();
+    let ripRelative = false;
+    if (/^rel\s+/i.test(inner)) {
+      ripRelative = true;
+      inner = inner.replace(/^rel\s+/i, '').trim();
+    }
+
+    // Split signed terms inside brackets
+    const terms: { sign: bigint; term: string }[] = [];
+    let cur = '';
+    let sign = 1n;
+    for (let i = 0; i < inner.length; i++) {
+      const ch = inner[i];
+      if ((ch === '+' || ch === '-') && cur.trim() !== '') {
+        terms.push({ sign, term: cur.trim() });
+        sign = ch === '-' ? -1n : 1n;
+        cur = '';
+      } else if (ch === '-' && cur.trim() === '') {
+        sign = -sign;
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim() !== '') terms.push({ sign, term: cur.trim() });
+
+    let base: string | undefined;
+    let index: string | undefined;
+    let scale = 1;
+    let disp = 0n;
+    let memLabel: string | undefined;
+
+    for (const { sign: tSign, term } of terms) {
+      if (term.includes('*')) {
+        const [a, b] = term.split('*').map((p) => p.trim());
+        const aLow = a.toLowerCase();
+        const bLow = b.toLowerCase();
+        if (REG_ALIASES.has(aLow)) {
+          index = aLow;
+          scale = Number(parseIntLiteral(b) ?? 1n);
+        } else if (REG_ALIASES.has(bLow)) {
+          index = bLow;
+          scale = Number(parseIntLiteral(a) ?? 1n);
+        } else {
+          const val = evalSimpleExpr(term, symbols);
+          if (val !== null) disp += tSign * val;
+        }
+      } else if (REG_ALIASES.has(term.toLowerCase())) {
+        const r = term.toLowerCase();
+        if (r === 'rip') {
+          ripRelative = true;
+        } else if (!base) {
+          base = r;
+        } else if (!index) {
+          index = r;
+          scale = 1;
+        }
+      } else {
+        const num = parseIntLiteral(term);
+        if (num !== null) {
+          disp += tSign * num;
+        } else if (symbols.has(term)) {
+          if (!memLabel) {
+            memLabel = term;
+          } else {
+            disp += tSign * symbols.get(term)!;
+          }
+        } else {
+          memLabel = memLabel ? memLabel : term;
+        }
+      }
+    }
+
+    return {
+      kind: 'mem',
+      size: explicitSize,
+      base,
+      index,
+      scale,
+      disp,
+      memLabel,
+      ripRelative,
+    };
+  }
+
+  // Register?
+  const lower = s.toLowerCase();
+  if (REG_ALIASES.has(lower)) {
+    return { kind: 'reg', reg: lower, size: explicitSize ?? getRegSize(lower) };
+  }
+
+  // Immediate numeric literal?
+  const imm = parseIntLiteral(s);
+  if (imm !== null) {
+    return { kind: 'imm', imm, size: explicitSize };
+  }
+
+  // Constant symbol or label?
+  return { kind: 'label', label: s, size: explicitSize };
+}
+
+function normalizeAttMnemonic(mnemonic: string, operands: Operand[]): { mnemonic: string; size?: 8 | 16 | 32 | 64 } {
+  const m = mnemonic.toLowerCase();
+  if (['jmp', 'je', 'jz', 'jne', 'jnz', 'jl', 'jle', 'jg', 'jge', 'jb', 'jbe', 'ja', 'jae', 'js', 'jns', 'jo', 'jno', 'call', 'ret', 'syscall', 'nop', 'hlt', 'int', 'int3', 'leave', 'loop'].includes(m)) {
+    return { mnemonic: m };
+  }
+  const suffix = m.slice(-1);
+  const stem = m.slice(0, -1);
+  const sizedStems = [
+    'mov', 'add', 'sub', 'xor', 'or', 'and', 'cmp', 'test', 'lea',
+    'push', 'pop', 'inc', 'dec', 'neg', 'not', 'imul', 'mul', 'idiv', 'div',
+    'shl', 'shr', 'sar', 'sal', 'xchg',
+  ];
+  if (sizedStems.includes(stem) && ['b', 'w', 'l', 'q'].includes(suffix)) {
+    const sz: 8 | 16 | 32 | 64 = suffix === 'b' ? 8 : suffix === 'w' ? 16 : suffix === 'l' ? 32 : 64;
+    for (const op of operands) {
+      if (!op.size) op.size = sz;
+    }
+    return { mnemonic: stem, size: sz };
+  }
+  return { mnemonic: m };
+}
+
+/**
+ * Generates realistic x86-64 machine-code bytes for display in disassembly and ELF64 export.
+ */
+function encodeApproxBytes(mnemonic: string, operands: Operand[]): Uint8Array {
+  const regCode = (r?: string): number => {
+    const map: Record<string, number> = {
+      rax: 0, eax: 0, ax: 0, al: 0,
+      rcx: 1, ecx: 1, cx: 1, cl: 1,
+      rdx: 2, edx: 2, dx: 2, dl: 2,
+      rbx: 3, ebx: 3, bx: 3, bl: 3,
+      rsp: 4, esp: 4, sp: 4, spl: 4,
+      rbp: 5, ebp: 5, bp: 5, bpl: 5,
+      rsi: 6, esi: 6, si: 6, sil: 6,
+      rdi: 7, edi: 7, di: 7, dil: 7,
+      r8: 8, r8d: 8, r8w: 8, r8b: 8,
+      r9: 9, r9d: 9, r9w: 9, r9b: 9,
+      r10: 10, r10d: 10, r10w: 10, r10b: 10,
+      r11: 11, r11d: 11, r11w: 11, r11b: 11,
+      r12: 12, r12d: 12, r12w: 12, r12b: 12,
+      r13: 13, r13d: 13, r13w: 13, r13b: 13,
+      r14: 14, r14d: 14, r14w: 14, r14b: 14,
+      r15: 15, r15d: 15, r15w: 15, r15b: 15,
+    };
+    return map[(r ?? '').toLowerCase()] ?? 0;
+  };
+
+  const i32 = (v: bigint): number[] => {
+    const u = BigInt.asUintN(32, v);
+    return [
+      Number(u & 0xffn),
+      Number((u >> 8n) & 0xffn),
+      Number((u >> 16n) & 0xffn),
+      Number((u >> 24n) & 0xffn),
+    ];
+  };
+
+  const m = mnemonic.toLowerCase();
+  const [d, s] = operands;
+
+  if (m === 'syscall') return new Uint8Array([0x0f, 0x05]);
+  if (m === 'ret') return new Uint8Array([0xc3]);
+  if (m === 'nop') return new Uint8Array([0x90]);
+  if (m === 'hlt') return new Uint8Array([0xf4]);
+  if (m === 'int3') return new Uint8Array([0xcc]);
+  if (m === 'leave') return new Uint8Array([0xc9]);
+  if (m === 'cdq') return new Uint8Array([0x99]);
+  if (m === 'cqo') return new Uint8Array([0x48, 0x99]);
+  if (m === 'pushfq') return new Uint8Array([0x9c]);
+  if (m === 'popfq') return new Uint8Array([0x9d]);
+  if (m === 'int') return new Uint8Array([0xcd, Number((d?.imm ?? 0x80n) & 0xffn)]);
+
+  if (m === 'push' && d?.kind === 'reg') {
+    const rc = regCode(d.reg);
+    return rc >= 8 ? new Uint8Array([0x41, 0x50 + (rc & 7)]) : new Uint8Array([0x50 + rc]);
+  }
+  if (m === 'pop' && d?.kind === 'reg') {
+    const rc = regCode(d.reg);
+    return rc >= 8 ? new Uint8Array([0x41, 0x58 + (rc & 7)]) : new Uint8Array([0x58 + rc]);
+  }
+
+  if (m === 'mov' && d?.kind === 'reg' && s?.kind === 'imm') {
+    const rc = regCode(d.reg);
+    const rex = 0x48 | (rc >= 8 ? 1 : 0);
+    return new Uint8Array([rex, 0xc7, 0xc0 + (rc & 7), ...i32(s.imm ?? 0n)]);
+  }
+  if (m === 'mov' && d?.kind === 'reg' && s?.kind === 'reg') {
+    const dc = regCode(d.reg);
+    const sc = regCode(s.reg);
+    const rex = 0x48 | (sc >= 8 ? 4 : 0) | (dc >= 8 ? 1 : 0);
+    return new Uint8Array([rex, 0x89, 0xc0 | ((sc & 7) << 3) | (dc & 7)]);
+  }
+  if (m === 'xor' && d?.kind === 'reg' && s?.kind === 'reg') {
+    const dc = regCode(d.reg);
+    const sc = regCode(s.reg);
+    const rex = 0x48 | (sc >= 8 ? 4 : 0) | (dc >= 8 ? 1 : 0);
+    return new Uint8Array([rex, 0x31, 0xc0 | ((sc & 7) << 3) | (dc & 7)]);
+  }
+  if (m === 'add' && d?.kind === 'reg' && s?.kind === 'reg') {
+    const dc = regCode(d.reg);
+    const sc = regCode(s.reg);
+    const rex = 0x48 | (sc >= 8 ? 4 : 0) | (dc >= 8 ? 1 : 0);
+    return new Uint8Array([rex, 0x01, 0xc0 | ((sc & 7) << 3) | (dc & 7)]);
+  }
+  if (m === 'sub' && d?.kind === 'reg' && s?.kind === 'reg') {
+    const dc = regCode(d.reg);
+    const sc = regCode(s.reg);
+    const rex = 0x48 | (sc >= 8 ? 4 : 0) | (dc >= 8 ? 1 : 0);
+    return new Uint8Array([rex, 0x29, 0xc0 | ((sc & 7) << 3) | (dc & 7)]);
+  }
+  if (m === 'lea' && d?.kind === 'reg') {
+    const dc = regCode(d.reg);
+    const rex = 0x48 | (dc >= 8 ? 4 : 0);
+    return new Uint8Array([rex, 0x8d, 0x05 | ((dc & 7) << 3), 0x00, 0x00, 0x00, 0x00]);
+  }
+  if (m === 'call') return new Uint8Array([0xe8, 0x00, 0x00, 0x00, 0x00]);
+  if (m === 'jmp') return new Uint8Array([0xeb, 0x00]);
+  if (m.startsWith('j')) return new Uint8Array([0x0f, 0x84, 0x00, 0x00, 0x00, 0x00]);
+  if (m === 'inc' && d?.kind === 'reg') {
+    const rc = regCode(d.reg);
+    return new Uint8Array([0x48 | (rc >= 8 ? 1 : 0), 0xff, 0xc0 + (rc & 7)]);
+  }
+  if (m === 'dec' && d?.kind === 'reg') {
+    const rc = regCode(d.reg);
+    return new Uint8Array([0x48 | (rc >= 8 ? 1 : 0), 0xff, 0xc8 + (rc & 7)]);
+  }
+  if (m === 'cmp' && d?.kind === 'reg' && s?.kind === 'imm') {
+    const rc = regCode(d.reg);
+    return new Uint8Array([0x48 | (rc >= 8 ? 1 : 0), 0x83, 0xf8 + (rc & 7), Number((s.imm ?? 0n) & 0xffn)]);
+  }
+  return new Uint8Array([0x48, 0x89, 0xc0]);
+}
+
+interface ParsedSourceLine {
+  lineNo: number;
+  section: 'text' | 'data' | 'rodata' | 'bss';
+  label?: string;
+  content: string;
+}
+
+export function assembleProgram(source: string, dialect: AssemblerDialect): CompiledProgram {
+  const diagnostics: Diagnostic[] = [];
+  const symbols = new Map<string, bigint>();
+  const constSymbols = new Set<string>();
+  const dataBytesArr: number[] = [];
+  let bssOffset = 0;
+  let globalEntry = '_start';
+  let currentSection: 'text' | 'data' | 'rodata' | 'bss' = 'text';
+  let lastGlobalLabel = '';
+
+  const pre = preprocessAssembly(source);
+  diagnostics.push(...pre.diagnostics);
+  const rawLines = pre.lines;
+  const parsedLines: ParsedSourceLine[] = [];
+
+  // Pass 1: Collect sections, data/bss allocations, equ constants, and labels
+  for (let i = 0; i < rawLines.length; i++) {
+    const lineNo = rawLines[i].sourceLine;
+    let line = stripComment(rawLines[i].text, dialect).trim();
+    if (!line) continue;
+
+    // FASM / NASM / GAS directives
+    if (/^format\s+/i.test(line) || /^bits\s+/i.test(line) || /^\.intel_syntax/i.test(line) || /^\.att_syntax/i.test(line) || /^\.text$/i.test(line) || /^\.data$/i.test(line) || /^\.bss$/i.test(line) || /^\.rodata$/i.test(line) || /^\.align\b/i.test(line) || /^align\b/i.test(line) || /^extern\b/i.test(line) || /^\.extern\b/i.test(line)) {
+      if (/^\.text$/i.test(line)) currentSection = 'text';
+      else if (/^\.data$/i.test(line)) currentSection = 'data';
+      else if (/^\.rodata$/i.test(line)) currentSection = 'rodata';
+      else if (/^\.bss$/i.test(line)) currentSection = 'bss';
+      continue;
+    }
+
+    const secMatch = line.match(/^(?:section|\.?section)\s+\.?([a-z0-9_]+)/i);
+    if (secMatch) {
+      const sName = secMatch[1].toLowerCase();
+      if (sName === 'data') currentSection = 'data';
+      else if (sName === 'rodata') currentSection = 'rodata';
+      else if (sName === 'bss') currentSection = 'bss';
+      else currentSection = 'text';
+      continue;
+    }
+
+    const segMatch = line.match(/^segment\s+(.+)$/i);
+    if (segMatch) {
+      const attrs = segMatch[1].toLowerCase();
+      currentSection = attrs.includes('executable') ? 'text' : 'data';
+      continue;
+    }
+
+    const entryMatch = line.match(/^(?:entry|global|\.globl|\.global)\s+([._a-zA-Z][._a-zA-Z0-9]*)/i);
+    if (entryMatch) {
+      globalEntry = entryMatch[1];
+      continue;
+    }
+
+    // Handle .equ name, value (GAS)
+    const gasEqu = line.match(/^\.equ\s+([._a-zA-Z][._a-zA-Z0-9]*)\s*,\s*(.+)$/i);
+    if (gasEqu) {
+      const name = gasEqu[1];
+      const expr = gasEqu[2];
+      const curAddr =
+        currentSection === 'text'
+          ? TEXT_BASE
+          : currentSection === 'bss'
+            ? BSS_BASE + BigInt(bssOffset)
+            : DATA_BASE + BigInt(dataBytesArr.length);
+      const val = evalSimpleExpr(expr, symbols, curAddr);
+      if (val !== null) {
+        symbols.set(name, val);
+        constSymbols.add(name);
+      } else {
+        diagnostics.push({ line: lineNo, severity: 'error', message: `Cannot evaluate .equ expression: ${expr}` });
+      }
+      continue;
+    }
+
+    // Extract label if present (label: ...)
+    let label: string | undefined;
+    const lblMatch = line.match(/^([._@a-zA-Z][._@a-zA-Z0-9]*)\s*:\s*(.*)$/);
+    if (lblMatch) {
+      let rawLbl = lblMatch[1];
+      if (rawLbl.startsWith('..@')) {
+        // Macro-local unique label generated by preprocessor — keep as-is
+      } else if (rawLbl.startsWith('.') && lastGlobalLabel) {
+        rawLbl = `${lastGlobalLabel}${rawLbl}`;
+      } else if (!rawLbl.startsWith('.')) {
+        lastGlobalLabel = rawLbl;
+      }
+      label = rawLbl;
+      line = lblMatch[2].trim();
+    }
+
+    // Handle NASM equ without colon: msg_len equ $ - msg
+    const nasmEqu = line.match(/^([._a-zA-Z][._a-zA-Z0-9]*)\s+equ\s+(.+)$/i);
+    if (nasmEqu) {
+      const name = nasmEqu[1];
+      const expr = nasmEqu[2];
+      const curAddr =
+        currentSection === 'bss' ? BSS_BASE + BigInt(bssOffset) : DATA_BASE + BigInt(dataBytesArr.length);
+      const val = evalSimpleExpr(expr, symbols, curAddr);
+      if (val !== null) {
+        symbols.set(name, val);
+        constSymbols.add(name);
+      } else {
+        diagnostics.push({ line: lineNo, severity: 'error', message: `Cannot evaluate equ expression: ${expr}` });
+      }
+      continue;
+    }
+
+    // Handle NASM/FASM data definition without colon: msg db "Hello", 10
+    const dataDefNoColon = line.match(/^([._a-zA-Z][._a-zA-Z0-9]*)\s+(db|dw|dd|dq|resb|resw|resd|resq)\s+(.+)$/i);
+    if (dataDefNoColon) {
+      label = dataDefNoColon[1];
+      line = `${dataDefNoColon[2]} ${dataDefNoColon[3]}`;
+    }
+
+    if (currentSection === 'data' || currentSection === 'rodata') {
+      if (label) symbols.set(label, DATA_BASE + BigInt(dataBytesArr.length));
+      if (!line) continue;
+
+      const dMatch = line.match(/^(db|dw|dd|dq|\.byte|\.word|\.long|\.quad|\.ascii|\.asciz|\.string|\.space|\.skip)\s+(.+)$/i);
+      if (dMatch) {
+        const kw = dMatch[1].toLowerCase();
+        const rest = dMatch[2].trim();
+        if (kw === 'db' || kw === '.byte') {
+          dataBytesArr.push(...parseDataItems(rest, 1, symbols));
+        } else if (kw === 'dw' || kw === '.word') {
+          dataBytesArr.push(...parseDataItems(rest, 2, symbols));
+        } else if (kw === 'dd' || kw === '.long') {
+          dataBytesArr.push(...parseDataItems(rest, 4, symbols));
+        } else if (kw === 'dq' || kw === '.quad') {
+          dataBytesArr.push(...parseDataItems(rest, 8, symbols));
+        } else if (kw === '.ascii') {
+          if ((rest.startsWith('"') && rest.endsWith('"')) || (rest.startsWith("'") && rest.endsWith("'"))) {
+            dataBytesArr.push(...decodeEscapedString(rest.slice(1, -1)));
+          }
+        } else if (kw === '.asciz' || kw === '.string') {
+          if ((rest.startsWith('"') && rest.endsWith('"')) || (rest.startsWith("'") && rest.endsWith("'"))) {
+            dataBytesArr.push(...decodeEscapedString(rest.slice(1, -1)), 0);
+          }
+        } else if (kw === '.space' || kw === '.skip') {
+          const count = Number(evalSimpleExpr(rest, symbols) ?? 0n);
+          for (let k = 0; k < Math.min(count, 65536); k++) dataBytesArr.push(0);
+        }
+      } else {
+        diagnostics.push({ line: lineNo, severity: 'warning', message: `Ignored data directive: ${line}` });
+      }
+      continue;
+    }
+
+    if (currentSection === 'bss') {
+      if (label) symbols.set(label, BSS_BASE + BigInt(bssOffset));
+      if (!line) continue;
+      const bMatch = line.match(/^(resb|resw|resd|resq|\.skip|\.space|\.zero)\s+(.+)$/i);
+      if (bMatch) {
+        const kw = bMatch[1].toLowerCase();
+        const cnt = Number(evalSimpleExpr(bMatch[2], symbols) ?? 0n);
+        const mult = kw === 'resw' ? 2 : kw === 'resd' ? 4 : kw === 'resq' ? 8 : 1;
+        bssOffset += Math.max(0, Math.min(cnt * mult, 65536));
+      }
+      continue;
+    }
+
+    // Text section
+    parsedLines.push({ lineNo, section: 'text', label, content: line });
+  }
+
+  // Pass 2: Assign exact addresses to text labels & instructions
+  const instructions: AssembledInstruction[] = [];
+  const textBytesArr: number[] = [];
+  let pc = TEXT_BASE;
+  lastGlobalLabel = '';
+
+  // First record label addresses using estimated instruction lengths
+  const pendingInstructions: {
+    lineNo: number;
+    label?: string;
+    mnemonic: string;
+    operandsRaw: string;
+    operands: Operand[];
+    bytes: Uint8Array;
+    scope: string;
+  }[] = [];
+
+  for (const pl of parsedLines) {
+    if (pl.label) {
+      if (!pl.label.includes('.') && !pl.label.startsWith('.')) {
+        lastGlobalLabel = pl.label;
+      } else if (pl.label.includes('.')) {
+        lastGlobalLabel = pl.label.split('.')[0];
+      }
+      symbols.set(pl.label, pc);
+    }
+    if (!pl.content) continue;
+
+    const parts = pl.content.match(/^([a-zA-Z0-9_]+)(?:\s+(.*))?$/);
+    if (!parts) {
+      diagnostics.push({ line: pl.lineNo, severity: 'error', message: `Syntax error: "${pl.content}"` });
+      continue;
+    }
+
+    let mnemonic = parts[1].toLowerCase();
+    const operandsRaw = (parts[2] ?? '').trim();
+    const rawOps = operandsRaw ? splitTopLevelCommas(operandsRaw) : [];
+
+    let operands: Operand[] = [];
+    if (dialect === 'gas-att') {
+      operands = rawOps.map((op) => parseAttOperand(op, symbols)).reverse();
+      const norm = normalizeAttMnemonic(mnemonic, operands);
+      mnemonic = norm.mnemonic;
+    } else {
+      operands = rawOps.map((op) => parseIntelOperand(op, symbols));
+    }
+
+    const bytes = encodeApproxBytes(mnemonic, operands);
+    pendingInstructions.push({
+      lineNo: pl.lineNo,
+      label: pl.label,
+      mnemonic,
+      operandsRaw,
+      operands,
+      bytes,
+      scope: lastGlobalLabel,
+    });
+    pc += BigInt(bytes.length);
+  }
+
+  // Pass 3: Resolve scoped local labels (e.g., ".loop" -> "_start.loop") & constants
+  for (const p of pendingInstructions) {
+    const resolvedOps = p.operands.map((op) => {
+      if (op.kind === 'label' && op.label) {
+        let target = op.label;
+        if (target.startsWith('.') && p.scope && symbols.has(`${p.scope}${target}`)) {
+          target = `${p.scope}${target}`;
+        }
+        if (constSymbols.has(target) && symbols.has(target)) {
+          return { kind: 'imm' as const, imm: symbols.get(target)!, size: op.size };
+        }
+        // Evaluate arithmetic expressions like "len + 1"
+        if (/[+\-*]/.test(target)) {
+          const val = evalSimpleExpr(target, symbols);
+          if (val !== null) {
+            return { kind: 'imm' as const, imm: val, size: op.size };
+          }
+        }
+        return { ...op, label: target };
+      }
+      if (op.kind === 'mem' && op.memLabel) {
+        let lbl = op.memLabel;
+        if (lbl.startsWith('.') && p.scope && symbols.has(`${p.scope}${lbl}`)) {
+          lbl = `${p.scope}${lbl}`;
+        }
+        // Handle expressions like "text + len - 1" inside [rel ...]
+        if (lbl.includes('+') || lbl.includes('-') || lbl.includes('*')) {
+          const val = evalSimpleExpr(lbl, symbols);
+          if (val !== null) {
+            return { ...op, memLabel: undefined, disp: (op.disp ?? 0n) + val };
+          }
+        }
+        if (symbols.has(lbl)) {
+          return { ...op, memLabel: lbl };
+        }
+      }
+      return op;
+    });
+
+    const address = TEXT_BASE + BigInt(textBytesArr.length);
+    for (const b of p.bytes) textBytesArr.push(b);
+
+    instructions.push({
+      address,
+      bytes: p.bytes,
+      mnemonic: p.mnemonic,
+      operandsRaw: p.operandsRaw,
+      operands: resolvedOps,
+      sourceLine: p.lineNo,
+      label: p.label,
+    });
+  }
+
+  const entryPoint = symbols.get(globalEntry) ?? symbols.get('_start') ?? symbols.get('main') ?? TEXT_BASE;
+
+  if (instructions.length === 0 && diagnostics.filter((d) => d.severity === 'error').length === 0) {
+    diagnostics.push({
+      line: 1,
+      severity: 'warning',
+      message: 'No executable instructions found in .text section.',
+    });
+  }
+
+  const program: CompiledProgram = {
+    dialect,
+    entryPoint,
+    textBase: TEXT_BASE,
+    dataBase: DATA_BASE,
+    bssBase: BSS_BASE,
+    textBytes: new Uint8Array(textBytesArr),
+    dataBytes: new Uint8Array(dataBytesArr),
+    bssSize: bssOffset,
+    instructions,
+    symbols,
+    diagnostics,
+    ok: diagnostics.every((d) => d.severity !== 'error'),
+    expandedSource: pre.expandedText,
+    macroStats: { macros: pre.macroCount, repExpansions: pre.repExpansions },
+  };
+
+  if (program.ok) {
+    program.elfBytes = buildElf64Binary(program);
+  }
+
+  return program;
+}
