@@ -262,17 +262,39 @@ jobs:
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
-          # Optional signing / notarization secrets (skipped automatically when unset)
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Load into staging vars so unset GitHub Secrets are NEVER exported as empty strings.
+          # Tauri v2 treats an empty APPLE_CERTIFICATE="" as a present PKCS#12 file and fails on macOS.
+          SECRET_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          SECRET_APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SECRET_APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          SECRET_APPLE_ID: ${{ secrets.APPLE_ID }}
+          SECRET_APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          SECRET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          SECRET_TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          SECRET_TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+
+          # Only export signing/notarization variables when the corresponding secret is non-empty
+          for pair in \
+            "APPLE_CERTIFICATE:SECRET_APPLE_CERTIFICATE" \
+            "APPLE_CERTIFICATE_PASSWORD:SECRET_APPLE_CERTIFICATE_PASSWORD" \
+            "APPLE_SIGNING_IDENTITY:SECRET_APPLE_SIGNING_IDENTITY" \
+            "APPLE_ID:SECRET_APPLE_ID" \
+            "APPLE_PASSWORD:SECRET_APPLE_PASSWORD" \
+            "APPLE_TEAM_ID:SECRET_APPLE_TEAM_ID" \
+            "TAURI_SIGNING_PRIVATE_KEY:SECRET_TAURI_SIGNING_PRIVATE_KEY" \
+            "TAURI_SIGNING_PRIVATE_KEY_PASSWORD:SECRET_TAURI_SIGNING_PRIVATE_KEY_PASSWORD"; do
+            target="${pair%%:*}"
+            src="${pair#*:}"
+            val="${!src:-}"
+            if [ -n "${val}" ]; then
+              export "${target}=${val}"
+            else
+              unset "${target}" || true
+            fi
+          done
+
           npx --yes @tauri-apps/cli@2 build ${{ matrix.tauri_args }}
 
       - name: Collect installers & compute metadata
@@ -334,26 +356,38 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, build]
-    if: github.event_name == 'push' || inputs.publish_release == true
+    # Publish whichever OS installers succeeded even if one platform fails independently
+    if: ${{ always() && needs.prepare.result == 'success' && needs.build.result != 'cancelled' && (github.event_name == 'push' || inputs.publish_release == true) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Download all platform installers
+      - name: Download available platform installers
         uses: actions/download-artifact@v4
         with:
           pattern: installers-*
           path: dist-release
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
+      - name: Verify artifacts & generate SHA-256 checksums
         shell: bash
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
         run: |
           set -euo pipefail
+          if [ ! -d dist-release ] || [ -z "$(ls -A dist-release 2>/dev/null)" ]; then
+            echo "::error::No installer artifacts were produced by any platform build."
+            exit 1
+          fi
+
           cd dist-release
           sha256sum * > SHA256SUMS.txt
           {
+            if [ "${BUILD_RESULT}" != "success" ]; then
+              echo "> **Note:** Some platform builds failed (\`${BUILD_RESULT}\`). Publishing available installers."
+              echo ""
+            fi
             echo "### Release Checksums (\`SHA256SUMS.txt\`)"
             echo '```text'
             cat SHA256SUMS.txt
