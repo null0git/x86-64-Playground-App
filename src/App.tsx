@@ -22,6 +22,7 @@ import {
   Shield,
   Package,
 } from 'lucide-react';
+import { Analytics } from '@vercel/analytics/react';
 import {
   AssemblerDialect,
   BenchmarkResult,
@@ -2326,6 +2327,9 @@ export default function App() {
         onClose={() => setShowPalette(false)}
         actions={paletteActions}
       />
+
+      {/* Vercel Web Analytics */}
+      <Analytics />
     </div>
   );
 }
