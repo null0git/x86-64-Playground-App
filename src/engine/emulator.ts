@@ -19,6 +19,7 @@ import {
   XMM_COUNT,
 } from './types';
 import { evalDebugExpr } from './expr';
+import { HW_MMIO_BASE, HW_MMIO_END, VirtualHardwareBus } from './peripherals';
 
 export const FB_BASE = 0x500000n;
 export const FB_WIDTH = 160;
@@ -201,6 +202,9 @@ export class X64Emulator {
   private pitStartMs = Date.now();
   private pitTicks = 0;
 
+  // Full Virtual Hardware & Embedded Lab (MMIO 0x520000..0x5207FF + I/O ports)
+  public readonly hardware = new VirtualHardwareBus();
+
   // Bounded memory access log for Cache & TLB simulation
   private memAccessLog: MemAccessEvent[] = [];
   private readonly maxMemAccessLog = 8192;
@@ -307,6 +311,7 @@ export class X64Emulator {
     this.keyQueue = [];
     this.pitStartMs = Date.now();
     this.pitTicks = 0;
+    this.hardware.reset();
     this.memAccessLog = [];
     this.currentExecLine = 0;
     this.exitCode = null;
@@ -728,6 +733,15 @@ export class X64Emulator {
       }
       return 0n;
     }
+    // Virtual Hardware & Embedded Lab MMIO (0x520000..0x5207FF)
+    if (addr >= HW_MMIO_BASE && addr < HW_MMIO_END) {
+      const n = size / 8;
+      let val = 0n;
+      for (let i = 0; i < n; i++) {
+        val |= BigInt(this.hardware.readByte(addr + BigInt(i))) << BigInt(i * 8);
+      }
+      return val;
+    }
     if (addr === 0n && this.protections.nx) {
       this.lastFault = 'SIGSEGV: Null pointer dereference on read (0x0).';
       throw new Error(this.lastFault);
@@ -769,6 +783,16 @@ export class X64Emulator {
     if (addr >= 0x510000n && addr < 0x510018n) {
       if (addr === 0x510008n || addr === 0x510009n) this.keyQueue = [];
       else if (addr === 0x510010n) this.pitTicks = 0;
+      return;
+    }
+    // Virtual Hardware & Embedded Lab MMIO (0x520000..0x5207FF)
+    if (addr >= HW_MMIO_BASE && addr < HW_MMIO_END) {
+      const n = size / 8;
+      let v = BigInt.asUintN(size, val);
+      for (let i = 0; i < n; i++) {
+        this.hardware.writeByte(addr + BigInt(i), Number(v & 0xffn));
+        v >>= 8n;
+      }
       return;
     }
     const n = size / 8;
@@ -1986,6 +2010,26 @@ export class X64Emulator {
         case 'sti': {
           break;
         }
+        case 'in': {
+          const port = Number(this.readOp(s, 16) & 0xffffn);
+          const dstSz = this.operandSize(d, 8);
+          let v = 0n;
+          for (let i = 0; i < dstSz / 8; i++) {
+            v |= BigInt(this.hardware.readPort(port + i)) << BigInt(i * 8);
+          }
+          this.writeOp(d, v, dstSz);
+          break;
+        }
+        case 'out': {
+          const port = Number(this.readOp(d, 16) & 0xffffn);
+          const srcSz = this.operandSize(s, 8);
+          let v = BigInt.asUintN(srcSz, this.readOp(s, srcSz));
+          for (let i = 0; i < srcSz / 8; i++) {
+            this.hardware.writePort(port + i, Number(v & 0xffn));
+            v >>= 8n;
+          }
+          break;
+        }
         case 'lodsb':
         case 'lodsw':
         case 'lodsd':
@@ -2127,7 +2171,14 @@ export class X64Emulator {
       }
 
       this.instructionsExecuted++;
-      if (this.instructionsExecuted % 64 === 0) this.pitTicks++;
+      if (this.instructionsExecuted % 64 === 0) {
+        this.pitTicks++;
+        if (this.hardware.irqMask & 0x02) this.hardware.irqPending |= 0x02;
+      }
+      if (this.hardware.tick(this.instructionsExecuted) && (this.hardware.irqMask & 0x08)) {
+        this.warnings.push('Watchdog Timer (WDT) expired — IRQ3 latched! Write 0xA5 to 0x5200C2 to kick.');
+        this.status = 'paused';
+      }
       this.estCycles += instr.estCycles ?? 1;
       this.opcodeCounts.set(m, (this.opcodeCounts.get(m) ?? 0) + 1);
       if (this.status === 'ready') this.status = 'paused';
@@ -2460,6 +2511,8 @@ export class X64Emulator {
       stdinEof: this.stdinEof,
       pitTicks: this.pitTicks,
       keyQueueLen: this.keyQueue.length,
+      hwVersion: this.hardware.version,
+      irqPending: this.hardware.irqPending,
     };
   }
 }

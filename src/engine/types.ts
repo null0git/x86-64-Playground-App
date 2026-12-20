@@ -284,6 +284,8 @@ export interface CPUSnapshot {
   stdinEof: boolean;
   pitTicks: number;
   keyQueueLen: number;
+  hwVersion: number;
+  irqPending: number;
 }
 
 export interface MemAccessEvent {

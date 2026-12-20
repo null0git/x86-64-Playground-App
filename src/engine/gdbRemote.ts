@@ -116,3 +116,175 @@ export class WebSocketGdbClient {
     this.pendingResolve = null;
   }
 }
+
+import type { X64Emulator } from './emulator';
+import type { CompiledProgram, RegisterName } from './types';
+
+export const GDB_X86_64_REGS: (RegisterName | 'eflags' | 'cs' | 'ss' | 'ds' | 'es' | 'fs' | 'gs')[] = [
+  'rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi', 'rbp', 'rsp',
+  'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15',
+  'rip', 'eflags', 'cs', 'ss', 'ds', 'es', 'fs', 'gs',
+];
+
+function u64ToLeHex(val: bigint): string {
+  let v = BigInt.asUintN(64, val);
+  let out = '';
+  for (let i = 0; i < 8; i++) {
+    out += Number(v & 0xffn).toString(16).padStart(2, '0');
+    v >>= 8n;
+  }
+  return out;
+}
+
+function u32ToLeHex(val: number): string {
+  let v = val >>> 0;
+  let out = '';
+  for (let i = 0; i < 4; i++) {
+    out += (v & 0xff).toString(16).padStart(2, '0');
+    v >>>= 8;
+  }
+  return out;
+}
+
+function leHexToBigInt(hex: string): bigint {
+  let out = 0n;
+  for (let i = 0; i + 1 < hex.length; i += 2) {
+    const b = parseInt(hex.slice(i, i + 2), 16);
+    if (!Number.isNaN(b)) out |= BigInt(b) << BigInt((i / 2) * 8);
+  }
+  return out;
+}
+
+/**
+ * Handles an incoming GDB Remote Serial Protocol (RSP) command from the Tauri TCP server
+ * directly against the live X64Emulator instance.
+ */
+export function handleGdbServerCommand(
+  payload: string,
+  emu: X64Emulator,
+  program: CompiledProgram | null,
+  breakpoints: Set<number>,
+  conditions: Record<number, string>,
+  onUpdateBp?: (next: Set<number>) => void,
+): string {
+  const cmd = payload.trim();
+  if (!cmd) return '';
+
+  if (cmd === '?') {
+    const s = emu.getSnapshot();
+    if (s.status === 'exited') {
+      const code = ((s.exitCode ?? 0) & 0xff).toString(16).padStart(2, '0');
+      return `W${code}`;
+    }
+    return 'S05';
+  }
+
+  if (cmd === 'CTRL_C') {
+    return 'S02';
+  }
+
+  if (cmd === 'g') {
+    const s = emu.getSnapshot();
+    let hex = '';
+    for (const r of GDB_X86_64_REGS) {
+      if (r === 'eflags') hex += u32ToLeHex(Number(s.rflagsValue & 0xffffffffn));
+      else if (r === 'cs') hex += u32ToLeHex(0x33);
+      else if (r === 'ss' || r === 'ds' || r === 'es') hex += u32ToLeHex(0x2b);
+      else if (r === 'fs' || r === 'gs') hex += u32ToLeHex(0);
+      else hex += u64ToLeHex(s.regs[r]);
+    }
+    return hex;
+  }
+
+  if (cmd.startsWith('G')) {
+    const data = cmd.slice(1);
+    let pos = 0;
+    for (const r of GDB_X86_64_REGS) {
+      const width = r === 'eflags' || r === 'cs' || r === 'ss' || r === 'ds' || r === 'es' || r === 'fs' || r === 'gs' ? 8 : 16;
+      if (pos + width > data.length) break;
+      const chunk = data.slice(pos, pos + width);
+      pos += width;
+      if (width === 16) emu.setRegisterValue(r as RegisterName, leHexToBigInt(chunk));
+    }
+    return 'OK';
+  }
+
+  if (cmd.startsWith('p')) {
+    const idx = parseInt(cmd.slice(1), 16);
+    const r = GDB_X86_64_REGS[idx];
+    if (!r) return '0000000000000000';
+    const s = emu.getSnapshot();
+    if (r === 'eflags') return u32ToLeHex(Number(s.rflagsValue & 0xffffffffn));
+    if (r === 'cs') return u32ToLeHex(0x33);
+    if (r === 'ss' || r === 'ds' || r === 'es') return u32ToLeHex(0x2b);
+    if (r === 'fs' || r === 'gs') return u32ToLeHex(0);
+    return u64ToLeHex(s.regs[r]);
+  }
+
+  if (cmd.startsWith('P')) {
+    const eq = cmd.indexOf('=');
+    if (eq < 0) return 'E01';
+    const idx = parseInt(cmd.slice(1, eq), 16);
+    const val = leHexToBigInt(cmd.slice(eq + 1));
+    const r = GDB_X86_64_REGS[idx];
+    if (!r || r === 'eflags' || r === 'cs' || r === 'ss' || r === 'ds' || r === 'es' || r === 'fs' || r === 'gs') {
+      return 'OK';
+    }
+    emu.setRegisterValue(r, val);
+    return 'OK';
+  }
+
+  if (cmd.startsWith('m')) {
+    const [addrHex, lenHex] = cmd.slice(1).split(',');
+    const addr = BigInt('0x' + (addrHex || '0'));
+    const len = Math.min(4096, Math.max(0, parseInt(lenHex || '0', 16)));
+    const bytes = emu.readBytes(addr, len);
+    return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  if (cmd.startsWith('M')) {
+    const [meta, hexData] = cmd.slice(1).split(':');
+    const [addrHex] = (meta || '').split(',');
+    const addr = BigInt('0x' + (addrHex || '0'));
+    const clean = hexData || '';
+    for (let i = 0; i + 1 < clean.length; i += 2) {
+      const b = parseInt(clean.slice(i, i + 2), 16);
+      if (!Number.isNaN(b)) emu.patchByte(addr + BigInt(i / 2), b);
+    }
+    return 'OK';
+  }
+
+  if (cmd.startsWith('Z0,') || cmd.startsWith('z0,')) {
+    const isAdd = cmd[0] === 'Z';
+    const addrHex = cmd.slice(3).split(',')[0];
+    const addr = BigInt('0x' + (addrHex || '0'));
+    const instr = program?.instructions.find((x) => x.address === addr);
+    if (instr && onUpdateBp) {
+      const next = new Set(breakpoints);
+      if (isAdd) next.add(instr.sourceLine);
+      else next.delete(instr.sourceLine);
+      onUpdateBp(next);
+    }
+    return 'OK';
+  }
+
+  if (cmd === 's' || cmd.startsWith('vCont;s')) {
+    emu.step();
+    const s = emu.getSnapshot();
+    if (s.status === 'exited') {
+      return `W${((s.exitCode ?? 0) & 0xff).toString(16).padStart(2, '0')}`;
+    }
+    return 'S05';
+  }
+
+  if (cmd === 'c' || cmd.startsWith('vCont;c')) {
+    emu.run(breakpoints, 200000, conditions);
+    const s = emu.getSnapshot();
+    if (s.status === 'exited') {
+      return `W${((s.exitCode ?? 0) & 0xff).toString(16).padStart(2, '0')}`;
+    }
+    return 'S05';
+  }
+
+  return '';
+}

@@ -60,6 +60,7 @@ import { ProtectionsModal } from './components/ProtectionsModal';
 import { CommandPalette, PaletteAction } from './components/CommandPalette';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { useDesktopBridge } from './hooks/useDesktopBridge';
+import { handleGdbServerCommand } from './engine/gdbRemote';
 
 const STORAGE_KEY = 'x64_playground_workspace_v1';
 const THEME_KEY = 'x64_playground_theme';
@@ -254,6 +255,9 @@ export default function App() {
   const [elfInfo, setElfInfo] = useState<ElfInfo | null>(null);
   const [cursor, setCursor] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
   const [stdinQueue, setStdinQueue] = useState('');
+  const [gdbServerRunning, setGdbServerRunning] = useState(false);
+  const [gdbServerClients, setGdbServerClients] = useState(0);
+  const [gdbServerLog, setGdbServerLog] = useState<string[]>([]);
 
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [tabNameDraft, setTabNameDraft] = useState('');
@@ -699,6 +703,60 @@ export default function App() {
     emuRef.current!.clearMemAccessLog();
     setSnapshot(emuRef.current!.getSnapshot());
   }, []);
+
+  const handleSyncHardware = useCallback(() => {
+    setSnapshot(emuRef.current!.getSnapshot());
+  }, []);
+
+  const handleStartGdbServer = useCallback(
+    async (port: number) => {
+      const msg = await desktop.startGdbServer(port);
+      setGdbServerRunning(true);
+      setGdbServerLog((prev) => [...prev.slice(-120), `Server started: ${msg}`]);
+      return msg;
+    },
+    [desktop],
+  );
+
+  const handleStopGdbServer = useCallback(async () => {
+    const msg = await desktop.stopGdbServer();
+    setGdbServerRunning(false);
+    setGdbServerClients(0);
+    setGdbServerLog((prev) => [...prev.slice(-120), 'Server stopped.']);
+    return msg;
+  }, [desktop]);
+
+  useEffect(() => {
+    if (!desktop.isTauri) return;
+    desktop.getGdbServerStatus().then((st) => {
+      setGdbServerRunning(st.running);
+      setGdbServerClients(st.clients);
+    });
+    const unsub = desktop.subscribeGdbServerEvents(
+      (id, payload) => {
+        const reply = handleGdbServerCommand(
+          payload,
+          emuRef.current!,
+          program,
+          breakpoints,
+          breakpointConditions,
+          (nextBp) => setBreakpoints(nextBp),
+        );
+        setGdbServerLog((prev) => [
+          ...prev.slice(-120),
+          `← ${payload}`,
+          `→ ${reply.length > 80 ? reply.slice(0, 80) + '…' : reply}`,
+        ]);
+        syncTraceAndSnapshot();
+        desktop.gdbServerReply(id, reply).catch(() => {});
+      },
+      (status, clients) => {
+        setGdbServerClients(clients);
+        setGdbServerLog((prev) => [...prev.slice(-120), `Client ${status} (active: ${clients})`]);
+      },
+    );
+    return unsub;
+  }, [desktop, program, breakpoints, breakpointConditions, syncTraceAndSnapshot]);
 
   const handleClearOutput = useCallback(() => {
     setSnapshot((prev) => ({ ...prev, stdout: '', lastError: null, lastFault: null, warnings: [] }));
@@ -1378,7 +1436,9 @@ export default function App() {
     } else if (cpuMode !== 'x86-64') {
       setElfInfo(null);
     }
-    if (ex.id === 'gui-framebuffer' || ex.id === 'bootloader-16' || ex.id === 'pit-timer-game') {
+    if (ex.id.startsWith('hardware-')) {
+      setInspectorTab('board');
+    } else if (ex.id === 'gui-framebuffer' || ex.id === 'bootloader-16' || ex.id === 'pit-timer-game') {
       setInspectorTab('display');
     } else if (ex.id === 'cache-thrash') {
       setInspectorTab('cache');
@@ -1524,6 +1584,7 @@ export default function App() {
       { id: 'view-memory', label: 'Open Memory Hex & Heatmap', category: 'View', onExecute: () => setInspectorTab('memory') },
       { id: 'view-stack', label: 'Open Stack Frame & ABI Visualizer', category: 'View', keywords: 'sysv win64 shadow', onExecute: () => setInspectorTab('stack') },
       { id: 'view-display', label: 'Open GUI Framebuffer & VGA Text Display', category: 'View', keywords: 'gui screen pixels vga pit keyboard 0x500000 0xb8000', onExecute: () => setInspectorTab('display') },
+      { id: 'view-board', label: 'Open Virtual Hardware Board (LEDs, LCD, OLED, Keypad, Motors, UART)', category: 'View', keywords: 'led rgb 7seg lcd hd44780 oled ssd1306 buzzer motor servo stepper uart i2c spi eeprom logic analyzer watchdog irq', onExecute: () => setInspectorTab('board') },
       { id: 'view-cache', label: 'Open CPU Cache & TLB Simulator', category: 'View', keywords: 'l1 l2 tlb lru fifo miss thrash', onExecute: () => setInspectorTab('cache') },
       { id: 'view-decomp', label: 'Open Decompiler / Pseudocode View', category: 'View', keywords: 'reverse pseudocode c ast', onExecute: () => setInspectorTab('decomp') },
       { id: 'view-fuzz', label: 'Open Multi-Input Fuzzer & Property Checks', category: 'View', keywords: 'fuzz edge case crash overflow', onExecute: () => setInspectorTab('fuzz') },
@@ -2111,6 +2172,13 @@ export default function App() {
               onLoadFuzzCase={handleLoadFuzzCase}
               isTauri={desktop.isTauri}
               onGdbRemoteSend={desktop.gdbRemoteSend}
+              hardware={emuRef.current!.hardware}
+              onSyncHardware={handleSyncHardware}
+              onStartGdbServer={handleStartGdbServer}
+              onStopGdbServer={handleStopGdbServer}
+              gdbServerRunning={gdbServerRunning}
+              gdbServerClients={gdbServerClients}
+              gdbServerLog={gdbServerLog}
             />
           </div>
         </div>

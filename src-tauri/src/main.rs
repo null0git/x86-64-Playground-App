@@ -259,13 +259,250 @@ fn gdb_remote_send(host: String, port: u16, payload: String) -> Result<String, S
     Ok(String::from_utf8_lossy(&buf).to_string())
 }
 
+fn format_rsp_packet(payload: &str) -> String {
+    let checksum: u8 = payload.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+    format!("${}#{:02x}", payload, checksum)
+}
+
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use tauri::Emitter;
+
+struct GdbServerState {
+    running: Arc<AtomicBool>,
+    port: Arc<Mutex<u16>>,
+    clients: Arc<AtomicUsize>,
+    next_id: Arc<AtomicU64>,
+    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>,
+}
+
+impl Default for GdbServerState {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            port: Arc::new(Mutex::new(1234)),
+            clients: Arc::new(AtomicUsize::new(0)),
+            next_id: Arc::new(AtomicU64::new(1)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+fn forward_to_emulator(
+    app: &tauri::AppHandle,
+    pending: &Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>,
+    next_id: &Arc<AtomicU64>,
+    payload: &str,
+) -> String {
+    let id = next_id.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel::<String>();
+    if let Ok(mut map) = pending.lock() {
+        map.insert(id, tx);
+    }
+    let _ = app.emit("gdb-server-request", vec![id.to_string(), payload.to_string()]);
+    match rx.recv_timeout(Duration::from_secs(4)) {
+        Ok(resp) => resp,
+        Err(_) => {
+            if let Ok(mut map) = pending.lock() {
+                map.remove(&id);
+            }
+            "E01".to_string()
+        }
+    }
+}
+
+fn handle_gdb_client(
+    mut stream: TcpStream,
+    app: tauri::AppHandle,
+    running: Arc<AtomicBool>,
+    clients: Arc<AtomicUsize>,
+    pending: Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>,
+    next_id: Arc<AtomicU64>,
+) {
+    clients.fetch_add(1, Ordering::Relaxed);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = app.emit("gdb-server-status", vec!["connected".to_string(), clients.load(Ordering::Relaxed).to_string()]);
+
+    let mut no_ack = false;
+    let mut in_packet = false;
+    let mut saw_hash = false;
+    let mut hash_left = 0usize;
+    let mut pkt_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+
+    while running.load(Ordering::Relaxed) {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &tmp[..n] {
+                    if b == 0x03 && !in_packet {
+                        // Ctrl+C interrupt
+                        let reply = forward_to_emulator(&app, &pending, &next_id, "CTRL_C");
+                        let _ = stream.write_all(format_rsp_packet(&reply).as_bytes());
+                        continue;
+                    }
+                    if !in_packet {
+                        if b == b'$' {
+                            in_packet = true;
+                            saw_hash = false;
+                            hash_left = 0;
+                            pkt_buf.clear();
+                        }
+                        continue;
+                    }
+                    if saw_hash {
+                        if hash_left > 0 {
+                            hash_left -= 1;
+                        }
+                        if hash_left == 0 {
+                            in_packet = false;
+                            saw_hash = false;
+                            if !no_ack {
+                                let _ = stream.write_all(b"+");
+                            }
+                            let payload = String::from_utf8_lossy(&pkt_buf).to_string();
+                            let response = match payload.as_str() {
+                                p if p.starts_with("qSupported") => {
+                                    "PacketSize=4000;QStartNoAckMode+;qXfer:features:read-".to_string()
+                                }
+                                "QStartNoAckMode" => {
+                                    no_ack = true;
+                                    "OK".to_string()
+                                }
+                                "qAttached" => "1".to_string(),
+                                "qTStatus" => "T0".to_string(),
+                                "qC" => "QC1".to_string(),
+                                "qfThreadInfo" => "m1".to_string(),
+                                "qsThreadInfo" => "l".to_string(),
+                                "vMustReplyEmpty" => "".to_string(),
+                                "vCont?" => "vCont;c;s".to_string(),
+                                p if p.starts_with('H') => "OK".to_string(),
+                                "D" | "k" => {
+                                    let _ = stream.write_all(format_rsp_packet("OK").as_bytes());
+                                    break;
+                                }
+                                other => forward_to_emulator(&app, &pending, &next_id, other),
+                            };
+                            let framed = format_rsp_packet(&response);
+                            if stream.write_all(framed.as_bytes()).is_err() {
+                                break;
+                            }
+                        }
+                    } else if b == b'#' {
+                        saw_hash = true;
+                        hash_left = 2;
+                    } else {
+                        pkt_buf.push(b);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+
+    clients.fetch_sub(1, Ordering::Relaxed);
+    let _ = app.emit("gdb-server-status", vec!["disconnected".to_string(), clients.load(Ordering::Relaxed).to_string()]);
+}
+
+#[tauri::command]
+fn start_gdb_server(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, GdbServerState>,
+    port: u16,
+) -> Result<String, String> {
+    if state.running.load(Ordering::Relaxed) {
+        return Ok(format!("Already running on 127.0.0.1:{}", *state.port.lock().unwrap()));
+    }
+    let addr = format!("127.0.0.1:{}", port);
+    let listener = TcpListener::bind(&addr)
+        .map_err(|e| format!("Failed to bind GDB RSP server on {}: {}", addr, e))?;
+    let _ = listener.set_nonblocking(true);
+
+    state.running.store(true, Ordering::Relaxed);
+    if let Ok(mut p) = state.port.lock() {
+        *p = port;
+    }
+
+    let running = Arc::clone(&state.running);
+    let clients = Arc::clone(&state.clients);
+    let pending = Arc::clone(&state.pending);
+    let next_id = Arc::clone(&state.next_id);
+    let app_clone = app.clone();
+
+    thread::spawn(move || {
+        while running.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let app_c = app_clone.clone();
+                    let run_c = Arc::clone(&running);
+                    let cli_c = Arc::clone(&clients);
+                    let pen_c = Arc::clone(&pending);
+                    let nxt_c = Arc::clone(&next_id);
+                    thread::spawn(move || {
+                        handle_gdb_client(stream, app_c, run_c, cli_c, pen_c, nxt_c);
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                Err(_) => break,
+            }
+        }
+        running.store(false, Ordering::Relaxed);
+    });
+
+    Ok(format!("Listening on {}", addr))
+}
+
+#[tauri::command]
+fn stop_gdb_server(state: tauri::State<'_, GdbServerState>) -> Result<String, String> {
+    state.running.store(false, Ordering::Relaxed);
+    if let Ok(mut map) = state.pending.lock() {
+        map.clear();
+    }
+    Ok("Stopped".to_string())
+}
+
+#[tauri::command]
+fn get_gdb_server_status(state: tauri::State<'_, GdbServerState>) -> Vec<String> {
+    vec![
+        if state.running.load(Ordering::Relaxed) { "running" } else { "stopped" }.to_string(),
+        state.port.lock().map(|p| p.to_string()).unwrap_or_else(|_| "1234".to_string()),
+        state.clients.load(Ordering::Relaxed).to_string(),
+    ]
+}
+
+#[tauri::command]
+fn gdb_server_reply(
+    state: tauri::State<'_, GdbServerState>,
+    id: u64,
+    payload: String,
+) -> Result<(), String> {
+    let sender = state.pending.lock().ok().and_then(|mut m| m.remove(&id));
+    if let Some(tx) = sender {
+        let _ = tx.send(payload);
+    }
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
+        .manage(GdbServerState::default())
         .invoke_handler(tauri::generate_handler![
             get_launch_files,
             open_native_file_dialog,
             save_native_file_dialog,
             gdb_remote_send,
+            start_gdb_server,
+            stop_gdb_server,
+            get_gdb_server_status,
+            gdb_server_reply,
         ])
         .run(tauri::generate_context!())
         .expect("error while running x86-64 Playground");

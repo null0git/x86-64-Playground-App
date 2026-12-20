@@ -191,6 +191,90 @@ export function useDesktopBridge() {
     }
   }, []);
 
+  const startGdbServer = useCallback(async (port: number): Promise<string> => {
+    const invoke = getTauriInvoke();
+    if (!invoke) throw new Error('GDB RSP TCP server requires the native Tauri desktop app.');
+    return invoke<string>('start_gdb_server', { port });
+  }, []);
+
+  const stopGdbServer = useCallback(async (): Promise<string> => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return 'Stopped';
+    return invoke<string>('stop_gdb_server');
+  }, []);
+
+  const getGdbServerStatus = useCallback(async (): Promise<{ running: boolean; port: number; clients: number }> => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return { running: false, port: 1234, clients: 0 };
+    try {
+      const res = await invoke<string[]>('get_gdb_server_status');
+      return {
+        running: res[0] === 'running',
+        port: Number(res[1]) || 1234,
+        clients: Number(res[2]) || 0,
+      };
+    } catch {
+      return { running: false, port: 1234, clients: 0 };
+    }
+  }, []);
+
+  const gdbServerReply = useCallback(async (id: number, payload: string): Promise<void> => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return;
+    await invoke<void>('gdb_server_reply', { id, payload });
+  }, []);
+
+  const subscribeGdbServerEvents = useCallback(
+    (
+      onRequest: (id: number, payload: string) => void,
+      onStatus?: (status: string, clients: number) => void,
+    ): (() => void) => {
+      const w = window as unknown as {
+        __TAURI_INTERNALS__?: {
+          invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+        };
+        __TAURI__?: {
+          event?: {
+            listen?: (
+              event: string,
+              cb: (e: { payload: string[] }) => void,
+            ) => Promise<() => void>;
+          };
+        };
+      };
+      const listen = w.__TAURI__?.event?.listen;
+      if (!listen) return () => {};
+      let disposed = false;
+      const unsubs: (() => void)[] = [];
+      listen('gdb-server-request', (ev) => {
+        if (disposed || !Array.isArray(ev.payload) || ev.payload.length < 2) return;
+        const id = Number(ev.payload[0]);
+        if (!Number.isNaN(id)) onRequest(id, ev.payload[1]);
+      })
+        .then((fn) => {
+          if (disposed) fn();
+          else unsubs.push(fn);
+        })
+        .catch(() => {});
+      if (onStatus) {
+        listen('gdb-server-status', (ev) => {
+          if (disposed || !Array.isArray(ev.payload) || ev.payload.length < 2) return;
+          onStatus(ev.payload[0], Number(ev.payload[1]) || 0);
+        })
+          .then((fn) => {
+            if (disposed) fn();
+            else unsubs.push(fn);
+          })
+          .catch(() => {});
+      }
+      return () => {
+        disposed = true;
+        unsubs.forEach((fn) => fn());
+      };
+    },
+    [],
+  );
+
   return {
     isTauri,
     launchFiles,
@@ -198,6 +282,11 @@ export function useDesktopBridge() {
     openNativeFile,
     saveNativeFile,
     gdbRemoteSend,
+    startGdbServer,
+    stopGdbServer,
+    getGdbServerStatus,
+    gdbServerReply,
+    subscribeGdbServerEvents,
     updateState,
     checkForUpdates,
     dismissUpdateState: () => setUpdateState({ status: 'idle' }),

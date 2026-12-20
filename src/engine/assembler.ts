@@ -64,7 +64,7 @@ const BASE_MNEMONICS = new Set([
   'and', 'or', 'xor', 'test', 'cmp',
   'shl', 'sal', 'shr', 'sar',
   'jmp', 'call', 'ret', 'leave', 'loop',
-  'nop', 'hlt', 'int', 'int3', 'syscall', 'cli', 'sti',
+  'nop', 'hlt', 'int', 'int3', 'syscall', 'cli', 'sti', 'in', 'out',
   'cdq', 'cqo', 'cdqe',
   'cld', 'std',
   'movsb', 'movsw', 'movsd', 'movsq', 'stosb', 'stosw', 'stosd', 'stosq',
@@ -104,7 +104,7 @@ const TWO_OPERAND_MNEMONICS = new Set([
   'movss', 'addss', 'subss', 'mulss', 'divss',
   'comiss', 'ucomiss', 'comisd', 'ucomisd',
   'sqrtps', 'sqrtsd', 'cvtsi2sd', 'cvttsd2si',
-  'vmovaps',
+  'vmovaps', 'in', 'out',
 ]);
 
 const THREE_OPERAND_MNEMONICS = new Set([
@@ -117,7 +117,7 @@ const MUTATES_DST_ONLY = new Set([
   'pop', 'inc', 'dec', 'neg', 'not', 'bswap', 'popcnt', 'cmpxchg',
   'movaps', 'movups', 'movdqa', 'movdqu', 'addps', 'subps', 'mulps', 'divps',
   'addsd', 'subsd', 'mulsd', 'divsd', 'pxor', 'xorps', 'por', 'pand',
-  'movss', 'addss', 'subss', 'mulss', 'divss', 'sqrtps', 'sqrtsd',
+  'movss', 'addss', 'subss', 'mulss', 'divss', 'sqrtps', 'sqrtsd', 'in',
   'cvtsi2sd', 'cvttsd2si', 'vmovaps', 'vaddps', 'vsubps', 'vmulps', 'vdivps', 'vpxor', 'vxorps',
 ]);
 

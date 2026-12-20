@@ -838,5 +838,164 @@ _start:
     syscall
 `,
   },
+  {
+    id: 'hardware-led-lcd',
+    title: 'Hardware: LEDs, 7-Seg & 16×2 LCD',
+    category: 'Hardware',
+    dialect: 'nasm',
+    args: '',
+    description: 'Drives the 8-LED bar (port 0x80), RGB LED, 4-digit 7-segment hex display, and 16×2 HD44780 LCD screen. Open the Board tab!',
+    code: `section .data
+    lcd_msg db "x86-64 EMBEDDED", 0
+
+section .text
+global _start
+
+_start:
+    ; Turn on alternating LEDs via hardware port OUT 0x80
+    mov     al, 0b10101010
+    out     0x80, al
+
+    ; Set RGB LED to cyan (R=0, G=200, B=255)
+    mov     byte [0x520021], 0
+    mov     byte [0x520022], 200
+    mov     byte [0x520023], 255
+
+    ; Show 0xBEEF on 4-digit 7-segment display (auto hex mode)
+    mov     word [0x520034], 0xbeef
+
+    ; Clear 16x2 HD44780 LCD (cmd 0x01) & set green backlight
+    mov     byte [0x520043], 0x01
+    mov     byte [0x520040], 0x01
+
+    ; Print line 1 via HD44780 data register (0x520041)
+    lea     rsi, [lcd_msg]
+.put_lcd:
+    mov     al, byte [rsi]
+    test    al, al
+    jz      .line2
+    mov     byte [0x520041], al
+    inc     rsi
+    jmp     .put_lcd
+
+.line2:
+    ; Move cursor to row 2 (DDRAM 0xC0) and write "READY!"
+    mov     byte [0x520040], 0xc0
+    mov     byte [0x520041], 'R'
+    mov     byte [0x520041], 'E'
+    mov     byte [0x520041], 'A'
+    mov     byte [0x520041], 'D'
+    mov     byte [0x520041], 'Y'
+    mov     byte [0x520041], '!'
+
+    ; Log a greeting over UART COM1 (port 0x3F8)
+    mov     al, 'O'
+    out     0x3f8, al
+    mov     al, 'K'
+    out     0x3f8, al
+    mov     al, 10
+    out     0x3f8, al
+
+    mov     rax, 60
+    xor     rdi, rdi
+    syscall
+`,
+  },
+  {
+    id: 'hardware-oled-buzzer',
+    title: 'Hardware: OLED, Motors & I²C EEPROM',
+    category: 'Hardware',
+    dialect: 'nasm',
+    args: '',
+    description: 'Draws a waveform on the 128×64 SSD1306 OLED (0x520400), turns the Servo/Stepper/DC motor, plays a 523Hz tone, and writes to the virtual 24LCxx EEPROM.',
+    code: `section .text
+global _start
+
+_start:
+    ; Draw diagonal/square pattern into SSD1306 OLED (page 0..7)
+    mov     rdi, 0x520400
+    xor     rcx, rcx
+.oled_loop:
+    mov     rax, rcx
+    and     rax, 0x7f
+    mov     bl, 0xaa
+    test    al, 8
+    jz      .write_col
+    mov     bl, 0x55
+.write_col:
+    mov     byte [rdi + rcx], bl
+    inc     rcx
+    cmp     rcx, 512
+    jl      .oled_loop
+
+    ; Set Servo to 135°, step 4-phase Stepper, spin DC motor at PWM 200
+    mov     byte [0x520090], 135
+    mov     byte [0x520091], 0b0001
+    mov     byte [0x520091], 0b0010
+    mov     byte [0x520091], 0b0100
+    mov     byte [0x520091], 0b1000
+    mov     byte [0x520092], 1      ; forward
+    mov     byte [0x520093], 200    ; PWM speed
+
+    ; Configure Piezo Buzzer: 523Hz (C5), enabled + medium volume
+    mov     word [0x520080], 523
+    mov     byte [0x520082], 0x81
+
+    ; Write 0x42 to I2C EEPROM (0x50) addr 0x10 and read RTC time
+    mov     byte [0x5200b0], 0x10
+    mov     byte [0x5200b1], 0x42
+    mov     byte [0x5200b2], 1      ; EEPROM write cmd
+    mov     byte [0x5200b2], 4      ; RTC read cmd
+
+    ; Update 7-seg with current temperature sensor value
+    movzx   rax, byte [0x520014]
+    mov     word [0x520034], ax
+
+    mov     rax, 60
+    xor     rdi, rdi
+    syscall
+`,
+  },
+  {
+    id: 'hardware-calc-keypad',
+    title: 'Hardware: Buttons, Switches & Keypad',
+    category: 'Hardware',
+    dialect: 'nasm',
+    args: '',
+    description: 'Reads DIP switches (port 0x61), Potentiometer 8-bit ADC (0x520012), and 4×4 keypad queue (0x520004) to update LEDs, Servo, and 7-Segment display.',
+    code: `section .text
+global _start
+
+_start:
+    ; Mirror DIP switches (port 0x61) straight to 8-LED bar (port 0x80)
+    in      al, 0x61
+    out     0x80, al
+
+    ; Read 8-bit ADC potentiometer (0..255) and map to Servo angle (0..180)
+    movzx   rax, byte [0x520012]
+    cmp     rax, 180
+    jle     .set_srv
+    mov     rax, 180
+.set_srv:
+    mov     byte [0x520090], al
+
+    ; Show ADC value on 4-digit 7-seg display (green tint)
+    mov     byte [0x520036], 0x03
+    mov     word [0x520034], ax
+
+    ; If a 4x4 keypad button is queued, show its ASCII on LCD
+    mov     al, byte [0x520005]
+    test    al, al
+    jz      .done
+    mov     bl, byte [0x520004]
+    mov     byte [0x520040], 0x01
+    mov     byte [0x520041], bl
+
+.done:
+    mov     rax, 60
+    xor     rdi, rdi
+    syscall
+`,
+  },
 ];
 

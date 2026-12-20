@@ -280,6 +280,30 @@ export function encodeInstruction(
     enc.notes.push(`Software interrupt 0x${(d?.imm ?? 0x80n).toString(16)}`);
     return finalize(enc, m, operands);
   }
+  if (m === 'in') {
+    const is8 = d?.kind === 'reg' && d.reg?.toLowerCase() === 'al';
+    if (s?.kind === 'imm' && s.imm !== undefined) {
+      enc.opcode = [is8 ? 0xe4 : 0xe5];
+      enc.imm = toLE(s.imm, 1);
+      enc.notes.push(`Port input ${is8 ? 'AL' : 'AX/EAX'} <- 0x${s.imm.toString(16)}`);
+    } else {
+      enc.opcode = [is8 ? 0xec : 0xed];
+      enc.notes.push(`Port input ${is8 ? 'AL' : 'AX/EAX'} <- DX`);
+    }
+    return finalize(enc, m, operands);
+  }
+  if (m === 'out') {
+    const is8 = s?.kind === 'reg' && s.reg?.toLowerCase() === 'al';
+    if (d?.kind === 'imm' && d.imm !== undefined) {
+      enc.opcode = [is8 ? 0xe6 : 0xe7];
+      enc.imm = toLE(d.imm, 1);
+      enc.notes.push(`Port output 0x${d.imm.toString(16)} <- ${is8 ? 'AL' : 'AX/EAX'}`);
+    } else {
+      enc.opcode = [is8 ? 0xee : 0xef];
+      enc.notes.push(`Port output DX <- ${is8 ? 'AL' : 'AX/EAX'}`);
+    }
+    return finalize(enc, m, operands);
+  }
 
   // Push / Pop reg
   if ((m === 'push' || m === 'pop') && d?.kind === 'reg') {

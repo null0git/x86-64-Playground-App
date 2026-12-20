@@ -35,6 +35,8 @@ import { CachePanel } from './CachePanel';
 import { DecompilerPanel } from './DecompilerPanel';
 import { FuzzerPanel } from './FuzzerPanel';
 import { RemoteGdbPanel } from './RemoteGdbPanel';
+import { BoardPanel } from './BoardPanel';
+import { VirtualHardwareBus } from '../engine/peripherals';
 import {
   disassembleX86_64,
   elfDisasmToRunnableProgram,
@@ -49,6 +51,7 @@ export type InspectorTab =
   | 'memory'
   | 'stack'
   | 'display'
+  | 'board'
   | 'cache'
   | 'decomp'
   | 'fuzz'
@@ -113,6 +116,13 @@ interface MemoryPanelProps {
   onLoadFuzzCase: (args: string, stdin: string) => void;
   isTauri: boolean;
   onGdbRemoteSend: (host: string, port: number, payload: string) => Promise<string>;
+  hardware: VirtualHardwareBus;
+  onSyncHardware: () => void;
+  onStartGdbServer: (port: number) => Promise<string>;
+  onStopGdbServer: () => Promise<string>;
+  gdbServerRunning: boolean;
+  gdbServerClients: number;
+  gdbServerLog: string[];
 }
 
 function getHeatBackground(
@@ -194,6 +204,13 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   onLoadFuzzCase,
   isTauri,
   onGdbRemoteSend,
+  hardware,
+  onSyncHardware,
+  onStartGdbServer,
+  onStopGdbServer,
+  gdbServerRunning,
+  gdbServerClients,
+  gdbServerLog,
 }) => {
   const [addrInput, setAddrInput] = useState(formatHex64(memoryAddress, 6));
   const [selectedByteAddr, setSelectedByteAddr] = useState<bigint>(memoryAddress);
@@ -500,6 +517,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     { id: 'memory', label: 'Memory' },
     { id: 'stack', label: 'Stack' },
     { id: 'display', label: 'Display' },
+    { id: 'board', label: 'Board' },
     { id: 'cache', label: 'Cache' },
     { id: 'decomp', label: 'Decomp' },
     { id: 'fuzz', label: 'Fuzz' },
@@ -810,11 +828,25 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
         />
       )}
 
-      {/* Remote GDB (TCP / WebSocket) tab */}
+      {/* Virtual Hardware & Embedded Lab tab */}
+      {activeTab === 'board' && (
+        <BoardPanel
+          hardware={hardware}
+          hwVersion={snapshot.hwVersion}
+          onSync={onSyncHardware}
+        />
+      )}
+
+      {/* Remote GDB (Server / TCP Client / WebSocket) tab */}
       {activeTab === 'remote' && (
         <RemoteGdbPanel
           isTauri={isTauri}
           onGdbRemoteSend={onGdbRemoteSend}
+          onStartGdbServer={onStartGdbServer}
+          onStopGdbServer={onStopGdbServer}
+          gdbServerRunning={gdbServerRunning}
+          gdbServerClients={gdbServerClients}
+          gdbServerLog={gdbServerLog}
         />
       )}
 
