@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version override (e.g. 1.0.0). Defaults to tauri.conf.json.'
+        description: 'Release version override (e.g. 1.1.0). Defaults to tauri.conf.json.'
         required: false
         type: string
       targets:
@@ -66,27 +66,36 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
 
-      - name: Validate release tag points to latest main
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Validate release ref against latest default branch
         shell: bash
         run: |
           set -euo pipefail
 
-          git fetch origin main:refs/remotes/origin/main
-
-          TAG_SHA="$(git rev-parse HEAD)"
-          MAIN_SHA="$(git rev-parse origin/main)"
-
-          echo "Tag commit:  $TAG_SHA"
-          echo "Main commit: $MAIN_SHA"
-
-          if [[ "$TAG_SHA" != "$MAIN_SHA" ]]; then
-            echo "::error::Release tag points to an outdated commit."
-            echo "::error::Create a new tag from the latest main commit."
-            exit 1
+          DEFAULT_BRANCH="main"
+          if git ls-remote --exit-code --heads origin main >/dev/null 2>&1; then
+            DEFAULT_BRANCH="main"
+          elif git ls-remote --exit-code --heads origin master >/dev/null 2>&1; then
+            DEFAULT_BRANCH="master"
           fi
 
-          echo "Release tag is up to date."
+          git fetch origin "${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
+
+          HEAD_SHA="$(git rev-parse HEAD)"
+          BASE_SHA="$(git rev-parse "origin/${DEFAULT_BRANCH}")"
+
+          echo "Checked-out commit: ${HEAD_SHA} ($(git log -1 --oneline HEAD))"
+          echo "origin/${DEFAULT_BRANCH}:   ${BASE_SHA} ($(git log -1 --oneline "origin/${DEFAULT_BRANCH}"))"
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            if [[ "${HEAD_SHA}" != "${BASE_SHA}" ]]; then
+              echo "::error::Release tag points to an outdated commit (${HEAD_SHA}) instead of latest origin/${DEFAULT_BRANCH} (${BASE_SHA})."
+              echo "::error::Create a new tag from the latest ${DEFAULT_BRANCH} commit."
+              exit 1
+            fi
+            echo "Release tag matches latest origin/${DEFAULT_BRANCH}."
+          elif [[ "${HEAD_SHA}" != "${BASE_SHA}" ]]; then
+            echo "::warning::Manual workflow run is building ${HEAD_SHA}, which differs from latest origin/${DEFAULT_BRANCH} (${BASE_SHA})."
+          fi
 
       - name: Resolve version & build matrix
         id: meta
@@ -185,6 +194,7 @@ jobs:
       - name: Typecheck & verify production bundle
         shell: bash
         run: |
+          rm -rf dist
           npm run lint || echo "::warning::TypeScript lint reported warnings/errors; continuing release build."
           npm run build
 
@@ -220,11 +230,13 @@ jobs:
         with:
           targets: ${{ matrix.rust_targets }}
 
-      - name: Cache Cargo & Tauri build artifacts
+      - name: Cache Cargo dependencies (exclude workspace binary)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
-          key: tauri-${{ matrix.id }}
+          key: tauri-deps-${{ matrix.id }}-${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/Cargo.lock') }}
+          cache-workspace-crates: false
+          cache-on-failure: false
 
       - name: Install Linux packaging dependencies
         if: runner.os == 'Linux'
@@ -269,14 +281,20 @@ jobs:
             npm install --no-audit --no-fund
           fi
 
-      - name: Synchronize release version in Tauri & Cargo manifests
+      - name: Synchronize release version in manifests
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
         run: |
           node <<'EOF'
           const fs = require('fs');
           const v = process.env.RELEASE_VERSION;
+
+          const pkgPath = 'package.json';
+          const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+          pkg.version = v;
+          fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n');
 
           const confPath = 'src-tauri/tauri.conf.json';
           const conf = JSON.parse(fs.readFileSync(confPath, 'utf8'));
@@ -288,11 +306,50 @@ jobs:
             .replace(/^version\s*=\s*"[^"]+"/m, `version = "${v}"`);
           fs.writeFileSync(cargoPath, cargo);
           EOF
+          echo "Building commit: $(git log -1 --oneline)"
+          echo "Manifest versions synced to ${RELEASE_VERSION}"
+
+      - name: Clean stale bundles & verify fresh frontend build
+        shell: bash
+        env:
+          VITE_BUILD_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          VITE_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          rm -rf dist release-assets \
+            src-tauri/target/release/bundle \
+            src-tauri/target/universal-apple-darwin/release/bundle
+
+          npm run build
+
+          if [ ! -f dist/index.html ]; then
+            echo "::error::Fresh frontend build failed: dist/index.html missing."
+            exit 1
+          fi
+          if grep -q 'vite-plugin-pwa:register-sw' dist/index.html; then
+            echo "::error::dist/index.html still injects registerSW.js; Tauri WebView would cache stale bundles."
+            exit 1
+          fi
+
+          echo "Fresh dist/assets:"
+          ls -lh dist/assets | head -n 40
+
+          # Always recompile the workspace binary so Tauri re-embeds the fresh ../dist assets.
+          cargo clean --manifest-path src-tauri/Cargo.toml --release -p x86-64-playground || true
+          if [ -n "${{ matrix.rust_targets }}" ]; then
+            IFS=',' read -ra TARGETS <<< "${{ matrix.rust_targets }}"
+            for t in "${TARGETS[@]}"; do
+              cargo clean --manifest-path src-tauri/Cargo.toml --release --target "${t}" -p x86-64-playground || true
+            done
+          fi
+          touch src-tauri/build.rs src-tauri/src/main.rs
 
       - name: Build native installer bundles
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
+          VITE_BUILD_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          VITE_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
           # Load into staging vars so unset GitHub Secrets are NEVER exported as empty strings.
           # Tauri v2 treats an empty APPLE_CERTIFICATE="" as a present PKCS#12 file and fails on macOS.
           SECRET_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}

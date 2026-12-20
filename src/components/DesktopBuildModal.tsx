@@ -17,19 +17,19 @@ type OsTab = 'windows' | 'macos' | 'linux';
 const BUILD_COMMANDS: Record<OsTab, { title: string; outputs: string; prerequisites: string; command: string }> = {
   windows: {
     title: 'Windows Executable & Installer (.exe / .msi)',
-    outputs: 'x86-64 Playground_1.0.0_x64-setup.exe (NSIS) · .msi (WiX) · Portable .exe',
+    outputs: `x86-64 Playground_${CURRENT_APP_VERSION}_x64-setup.exe (NSIS) · .msi (WiX) · Portable .exe`,
     prerequisites: 'Node.js 20+, Rust (rustup), Visual Studio C++ Build Tools (WebView2 is preinstalled on Windows 10/11).',
     command: 'npm install && npm run tauri:build:win',
   },
   macos: {
     title: 'macOS App & Disk Image (.dmg / .app)',
-    outputs: 'x86-64 Playground_1.0.0_universal.dmg · .app bundle (Apple Silicon & Intel)',
+    outputs: `x86-64 Playground_${CURRENT_APP_VERSION}_universal.dmg · .app bundle (Apple Silicon & Intel)`,
     prerequisites: 'Node.js 20+, Rust (rustup), Xcode Command Line Tools (xcode-select --install).',
     command: 'npm install && npm run tauri:build:mac',
   },
   linux: {
     title: 'Linux Packages (.AppImage / .deb / .rpm)',
-    outputs: 'x86-64-playground_1.0.0_amd64.AppImage · .deb · .rpm',
+    outputs: `x86-64-playground_${CURRENT_APP_VERSION}_amd64.AppImage · .deb · .rpm`,
     prerequisites: 'Node.js 20+, Rust (rustup), libwebkit2gtk-4.1-dev, build-essential, librsvg2-dev.',
     command: 'npm install && npm run tauri:build:linux',
   },
