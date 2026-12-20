@@ -658,16 +658,47 @@ export default function App() {
 
   const handleSendStdin = useCallback(
     (text: string) => {
-      emuRef.current!.appendStdin(text);
-      const snap = emuRef.current!.getSnapshot();
-      setSnapshot(snap);
-      if (snap.status === 'paused') {
+      const cur = emuRef.current!.getSnapshot();
+      if (cur.status === 'waiting_input') {
+        emuRef.current!.appendStdin(text);
         emuRef.current!.run(breakpoints, 250000, breakpointConditions);
         syncTraceAndSnapshot();
+      } else {
+        setStdinQueue((prev) => prev + text);
+        emuRef.current!.appendStdin(text);
+        setSnapshot(emuRef.current!.getSnapshot());
       }
     },
     [breakpoints, breakpointConditions, syncTraceAndSnapshot],
   );
+
+  const handleSendEof = useCallback(() => {
+    emuRef.current!.sendStdinEof();
+    const cur = emuRef.current!.getSnapshot();
+    if (cur.status === 'paused' || cur.status === 'running') {
+      emuRef.current!.run(breakpoints, 250000, breakpointConditions);
+    }
+    syncTraceAndSnapshot();
+  }, [breakpoints, breakpointConditions, syncTraceAndSnapshot]);
+
+  const handleSendKey = useCallback(
+    (code: number) => {
+      emuRef.current!.pushKey(code);
+      const cur = emuRef.current!.getSnapshot();
+      if (cur.status === 'waiting_input' || cur.status === 'paused') {
+        emuRef.current!.run(breakpoints, 50000, breakpointConditions);
+      }
+      syncTraceAndSnapshot();
+    },
+    [breakpoints, breakpointConditions, syncTraceAndSnapshot],
+  );
+
+  const getMemAccessLog = useCallback(() => emuRef.current!.getMemAccessLog(), []);
+
+  const handleClearMemAccessLog = useCallback(() => {
+    emuRef.current!.clearMemAccessLog();
+    setSnapshot(emuRef.current!.getSnapshot());
+  }, []);
 
   const handleClearOutput = useCallback(() => {
     setSnapshot((prev) => ({ ...prev, stdout: '', lastError: null, lastFault: null, warnings: [] }));
@@ -1347,11 +1378,42 @@ export default function App() {
     } else if (cpuMode !== 'x86-64') {
       setElfInfo(null);
     }
-    if (ex.id === 'gui-framebuffer' || ex.id === 'bootloader-16') {
+    if (ex.id === 'gui-framebuffer' || ex.id === 'bootloader-16' || ex.id === 'pit-timer-game') {
       setInspectorTab('display');
+    } else if (ex.id === 'cache-thrash') {
+      setInspectorTab('cache');
+    } else if (ex.id === 'decompiler-demo') {
+      setInspectorTab('decomp');
     }
     setConsoleTab('output');
   };
+
+  const handleLoadElfToEditor = useCallback(
+    (name: string, source: string) => {
+      openTextSourceInTab(name, source);
+      setInspectorTab('disasm');
+    },
+    [openTextSourceInTab],
+  );
+
+  const handleLoadFuzzCase = useCallback(
+    (args: string, stdin: string) => {
+      updateActiveTab({ args });
+      setStdinQueue(stdin);
+      const compiled = program?.ok ? program : assembleCurrent(true);
+      if (!compiled.ok) return;
+      emuRef.current!.setVfsFiles(vfsFiles);
+      emuRef.current!.setWatchpoints(watchpoints);
+      emuRef.current!.setProtections(protections);
+      emuRef.current!.setTraceRecording(true);
+      emuRef.current!.loadProgram(compiled, args, stdin);
+      emuRef.current!.sendStdinEof();
+      emuRef.current!.run(breakpoints, 50000, breakpointConditions);
+      syncTraceAndSnapshot();
+      setConsoleTab('output');
+    },
+    [updateActiveTab, program, assembleCurrent, vfsFiles, watchpoints, protections, breakpoints, breakpointConditions, syncTraceAndSnapshot],
+  );
 
   // Global desktop keyboard shortcuts
   useEffect(() => {
@@ -1461,14 +1523,18 @@ export default function App() {
       { id: 'view-cfg', label: 'Open Control-Flow Graph (CFG)', category: 'View', keywords: 'blocks branches graph', onExecute: () => setInspectorTab('cfg') },
       { id: 'view-memory', label: 'Open Memory Hex & Heatmap', category: 'View', onExecute: () => setInspectorTab('memory') },
       { id: 'view-stack', label: 'Open Stack Frame & ABI Visualizer', category: 'View', keywords: 'sysv win64 shadow', onExecute: () => setInspectorTab('stack') },
-      { id: 'view-display', label: 'Open GUI Framebuffer & VGA Text Display', category: 'View', keywords: 'gui screen pixels vga 0x500000 0xb8000', onExecute: () => setInspectorTab('display') },
+      { id: 'view-display', label: 'Open GUI Framebuffer & VGA Text Display', category: 'View', keywords: 'gui screen pixels vga pit keyboard 0x500000 0xb8000', onExecute: () => setInspectorTab('display') },
+      { id: 'view-cache', label: 'Open CPU Cache & TLB Simulator', category: 'View', keywords: 'l1 l2 tlb lru fifo miss thrash', onExecute: () => setInspectorTab('cache') },
+      { id: 'view-decomp', label: 'Open Decompiler / Pseudocode View', category: 'View', keywords: 'reverse pseudocode c ast', onExecute: () => setInspectorTab('decomp') },
+      { id: 'view-fuzz', label: 'Open Multi-Input Fuzzer & Property Checks', category: 'View', keywords: 'fuzz edge case crash overflow', onExecute: () => setInspectorTab('fuzz') },
       { id: 'view-bits', label: 'Open Bitfield & IEEE-754 Calculator', category: 'View', keywords: 'bits float flags alu', onExecute: () => setInspectorTab('bits') },
       { id: 'view-bench', label: 'Open Benchmark & Trace Diff', category: 'View', keywords: 'cycles compare diff csv json', onExecute: () => setInspectorTab('bench') },
       { id: 'view-trace', label: 'Open Call Stack, Coverage & Branch Profiler', category: 'View', keywords: 'callstack profile hot branch', onExecute: () => setInspectorTab('trace') },
       { id: 'view-vfs', label: 'Open Virtual Filesystem (VFS)', category: 'View', keywords: 'open read write brk mmap', onExecute: () => setInspectorTab('vfs') },
       { id: 'view-tests', label: 'Open Inline Test Runner', category: 'View', keywords: 'assert regression pass fail', onExecute: () => setInspectorTab('tests') },
       { id: 'view-macros', label: 'Open Expanded Macro Output', category: 'View', keywords: 'macro rep define preprocessor include', onExecute: () => setInspectorTab('macros') },
-      { id: 'view-elf', label: 'Open ELF64 Inspector', category: 'View', onExecute: () => setInspectorTab('elf') },
+      { id: 'view-elf', label: 'Open ELF64 Inspector & Disassembler', category: 'View', keywords: 'elf symtab disasm loader', onExecute: () => setInspectorTab('elf') },
+      { id: 'view-remote', label: 'Open Remote GDB (TCP / WebSocket)', category: 'View', keywords: 'gdbserver qemu rsp remote tcp websocket', onExecute: () => setInspectorTab('remote') },
       { id: 'protections', label: 'Memory Protections & Fault Simulator (NX / RO / ASLR)', category: 'Memory', keywords: 'nx ro canary aslr fault sigsegv', onExecute: () => setShowProtectionsModal(true) },
       { id: 'clear-display', label: 'Clear Virtual GUI Display / VGA', category: 'Memory', onExecute: handleClearDisplay },
       { id: 'toggle-heat', label: heatmapEnabled ? 'Disable Memory Heatmap' : 'Enable Memory Heatmap', category: 'Memory', onExecute: () => setHeatmapEnabled((v) => !v) },
@@ -1948,6 +2014,7 @@ export default function App() {
               diagnostics={liveDiagnostics}
               stdinQueue={stdinQueue}
               onSendStdin={handleSendStdin}
+              onSendEof={handleSendEof}
               onClearOutput={handleClearOutput}
               gdbLog={gdbLog}
               onRunGdbCommand={handleRunGdbCommand}
@@ -2036,6 +2103,14 @@ export default function App() {
               baselineTrace={baselineTrace}
               onPinBaselineTrace={handlePinBaselineTrace}
               onClearBaselineTrace={() => setBaselineTrace([])}
+              getMemAccessLog={getMemAccessLog}
+              onClearMemAccessLog={handleClearMemAccessLog}
+              onSendKey={handleSendKey}
+              onLoadElfToEditor={handleLoadElfToEditor}
+              protections={protections}
+              onLoadFuzzCase={handleLoadFuzzCase}
+              isTauri={desktop.isTauri}
+              onGdbRemoteSend={desktop.gdbRemoteSend}
             />
           </div>
         </div>

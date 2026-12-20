@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Monitor, RotateCcw, Download } from 'lucide-react';
+import { Monitor, RotateCcw, Download, Keyboard } from 'lucide-react';
 import { FB_HEIGHT, FB_WIDTH, VGA_COLS, VGA_ROWS } from '../engine/emulator';
 
 interface DisplayPanelProps {
   getFramebuffer: () => Uint8Array;
   getVgaText: () => Uint8Array;
   fbVersion: number;
+  pitTicks?: number;
+  keyQueueLen?: number;
+  onSendKey?: (code: number) => void;
   onClearDisplay: () => void;
 }
 
@@ -13,9 +16,13 @@ export const DisplayPanel: React.FC<DisplayPanelProps> = ({
   getFramebuffer,
   getVgaText,
   fbVersion,
+  pitTicks = 0,
+  keyQueueLen = 0,
+  onSendKey,
   onClearDisplay,
 }) => {
   const [mode, setMode] = useState<'fb' | 'vga'>('fb');
+  const [focused, setFocused] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -44,6 +51,35 @@ export const DisplayPanel: React.FC<DisplayPanelProps> = ({
     return rows;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fbVersion, getVgaText]);
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (!onSendKey) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      onSendKey(10);
+    } else if (e.key === 'Backspace') {
+      e.preventDefault();
+      onSendKey(8);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      onSendKey(27);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      onSendKey(0x48);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      onSendKey(0x50);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      onSendKey(0x4b);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      onSendKey(0x4d);
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      onSendKey(e.key.charCodeAt(0));
+    }
+  };
 
   const exportPng = () => {
     const canvas = canvasRef.current;
@@ -83,7 +119,10 @@ export const DisplayPanel: React.FC<DisplayPanelProps> = ({
             VGA Text (0xB8000)
           </button>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
+          <span className="hidden sm:inline font-mono text-[10px] text-[var(--text-muted)]">
+            PIT:{pitTicks} · KBD:{keyQueueLen}
+          </span>
           {mode === 'fb' && (
             <button
               type="button"
@@ -105,7 +144,15 @@ export const DisplayPanel: React.FC<DisplayPanelProps> = ({
         </div>
       </div>
 
-      <div className="flex flex-1 flex-col items-center justify-center overflow-auto bg-black p-3">
+      <div
+        tabIndex={0}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        onKeyDown={handleKeyDown}
+        className={`flex flex-1 flex-col items-center justify-center overflow-auto bg-black p-3 outline-none ${
+          focused ? 'ring-1 ring-inset ring-[var(--accent)]' : ''
+        }`}
+      >
         {mode === 'fb' ? (
           <div className="space-y-2 text-center">
             <canvas
@@ -116,7 +163,13 @@ export const DisplayPanel: React.FC<DisplayPanelProps> = ({
               style={{ width: 480, height: 300, maxWidth: '100%', imageRendering: 'pixelated' }}
             />
             <div className="font-mono text-[10px] text-zinc-400">
-              160×100 RGBA mapped at 0x500000 · Works on Windows, macOS, Linux &amp; Web
+              160×100 RGBA @ 0x500000 · PIT Timer @ 0x510000/0x510010 · KBD @ 0x510008/0x510009
+            </div>
+            <div className="flex items-center justify-center gap-1.5 text-[10px] text-zinc-500">
+              <Keyboard className="h-3 w-3" />
+              {focused
+                ? 'Keyboard capture active (type or press arrow keys)'
+                : 'Click screen to capture live keyboard events'}
             </div>
           </div>
         ) : (

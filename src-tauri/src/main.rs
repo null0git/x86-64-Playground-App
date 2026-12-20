@@ -2,8 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 fn file_name_of(path: &str) -> String {
     Path::new(path)
@@ -210,12 +213,59 @@ fn save_native_file_dialog(default_name: String, content: String) -> Result<Opti
     Ok(Some(path))
 }
 
+/// Sends a single GDB Remote Serial Protocol (RSP) command over TCP to a real gdbserver or QEMU stub
+/// (e.g. host="127.0.0.1", port=1234, payload="g") and returns the decoded response payload.
+#[tauri::command]
+fn gdb_remote_send(host: String, port: u16, payload: String) -> Result<String, String> {
+    let addr = format!("{}:{}", host.trim(), port);
+    let mut stream = TcpStream::connect(&addr)
+        .map_err(|e| format!("Failed to connect to {}: {}", addr, e))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1800)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1800)));
+
+    let checksum: u8 = payload.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+    let packet = format!("${}#{:02x}", payload, checksum);
+    stream
+        .write_all(packet.as_bytes())
+        .map_err(|e| format!("TCP write failed: {}", e))?;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 2048];
+    let mut saw_hash = false;
+    let mut after_hash = 0usize;
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                for &b in &tmp[..n] {
+                    buf.push(b);
+                    if saw_hash {
+                        after_hash += 1;
+                        if after_hash >= 2 {
+                            let _ = stream.write_all(b"+");
+                            return Ok(String::from_utf8_lossy(&buf).to_string());
+                        }
+                    } else if b == b'#' {
+                        saw_hash = true;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                break;
+            }
+            Err(e) => return Err(format!("TCP read failed: {}", e)),
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             get_launch_files,
             open_native_file_dialog,
             save_native_file_dialog,
+            gdb_remote_send,
         ])
         .run(tauri::generate_context!())
         .expect("error while running x86-64 Playground");

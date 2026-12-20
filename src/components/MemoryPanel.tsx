@@ -31,6 +31,16 @@ import { EncodingPanel } from './EncodingPanel';
 import { DisplayPanel } from './DisplayPanel';
 import { BitfieldPanel } from './BitfieldPanel';
 import { BenchmarkDiffPanel } from './BenchmarkDiffPanel';
+import { CachePanel } from './CachePanel';
+import { DecompilerPanel } from './DecompilerPanel';
+import { FuzzerPanel } from './FuzzerPanel';
+import { RemoteGdbPanel } from './RemoteGdbPanel';
+import {
+  disassembleX86_64,
+  elfDisasmToRunnableProgram,
+  extractElf64Symbols,
+} from '../engine/elfDisasm';
+import { MemAccessEvent, MemoryProtections } from '../engine/types';
 
 export type InspectorTab =
   | 'disasm'
@@ -39,13 +49,17 @@ export type InspectorTab =
   | 'memory'
   | 'stack'
   | 'display'
+  | 'cache'
+  | 'decomp'
+  | 'fuzz'
   | 'bits'
   | 'bench'
   | 'trace'
   | 'vfs'
   | 'tests'
   | 'macros'
-  | 'elf';
+  | 'elf'
+  | 'remote';
 
 interface MemoryPanelProps {
   activeTab: InspectorTab;
@@ -91,6 +105,14 @@ interface MemoryPanelProps {
   baselineTrace: TraceEntry[];
   onPinBaselineTrace: () => void;
   onClearBaselineTrace: () => void;
+  getMemAccessLog: () => MemAccessEvent[];
+  onClearMemAccessLog: () => void;
+  onSendKey: (code: number) => void;
+  onLoadElfToEditor: (name: string, source: string) => void;
+  protections: MemoryProtections;
+  onLoadFuzzCase: (args: string, stdin: string) => void;
+  isTauri: boolean;
+  onGdbRemoteSend: (host: string, port: number, payload: string) => Promise<string>;
 }
 
 function getHeatBackground(
@@ -164,6 +186,14 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   baselineTrace,
   onPinBaselineTrace,
   onClearBaselineTrace,
+  getMemAccessLog,
+  onClearMemAccessLog,
+  onSendKey,
+  onLoadElfToEditor,
+  protections,
+  onLoadFuzzCase,
+  isTauri,
+  onGdbRemoteSend,
 }) => {
   const [addrInput, setAddrInput] = useState(formatHex64(memoryAddress, 6));
   const [selectedByteAddr, setSelectedByteAddr] = useState<bigint>(memoryAddress);
@@ -435,6 +465,34 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     [snapshot.hotOpcodes],
   );
 
+  const elfSymbols = useMemo(
+    () => (elfInfo?.isValid ? elfInfo.symbols ?? extractElf64Symbols(elfInfo) : []),
+    [elfInfo],
+  );
+
+  const elfDisasm = useMemo(() => {
+    if (!elfInfo?.isValid || activeTab !== 'elf') return [];
+    const textSec = elfInfo.sections.find((s) => s.name === '.text') ?? null;
+    const loadPh =
+      elfInfo.programHeaders.find((p) => p.type === 1 && p.flags.includes('X')) ??
+      elfInfo.programHeaders[0];
+    const baseAddr = textSec ? textSec.addr : loadPh ? loadPh.vaddr : elfInfo.entryPoint;
+    const offset = textSec ? textSec.offset : loadPh ? loadPh.offset : 0;
+    const size = textSec
+      ? textSec.size
+      : loadPh
+        ? Math.min(loadPh.filesz, 2048)
+        : Math.min(elfInfo.rawBytes.length, 512);
+    const slice = elfInfo.rawBytes.slice(offset, Math.min(elfInfo.rawBytes.length, offset + size));
+    return disassembleX86_64(slice, baseAddr, elfSymbols, 120);
+  }, [elfInfo, elfSymbols, activeTab]);
+
+  const activeSourceLine = useMemo(() => {
+    if (!program) return undefined;
+    const ins = program.instructions.find((x) => x.address === snapshot.regs.rip);
+    return ins?.sourceLine;
+  }, [program, snapshot.regs.rip]);
+
   const tabs: { id: InspectorTab; label: string }[] = [
     { id: 'disasm', label: 'Disasm' },
     { id: 'encode', label: 'Encode' },
@@ -442,6 +500,9 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     { id: 'memory', label: 'Memory' },
     { id: 'stack', label: 'Stack' },
     { id: 'display', label: 'Display' },
+    { id: 'cache', label: 'Cache' },
+    { id: 'decomp', label: 'Decomp' },
+    { id: 'fuzz', label: 'Fuzz' },
     { id: 'bits', label: 'Bits' },
     { id: 'bench', label: 'Bench' },
     { id: 'trace', label: 'Trace' },
@@ -449,6 +510,7 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     { id: 'tests', label: 'Tests' },
     { id: 'macros', label: 'Macros' },
     { id: 'elf', label: 'ELF64' },
+    { id: 'remote', label: 'GDB-R' },
   ];
 
   const handleCopyShellcode = async (mode: 'hex' | 'c' | 'py') => {
@@ -713,6 +775,46 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
           getVgaText={getVgaText}
           fbVersion={snapshot.fbVersion}
           onClearDisplay={onClearDisplay}
+          pitTicks={snapshot.pitTicks}
+          keyQueueLen={snapshot.keyQueueLen}
+          onSendKey={onSendKey}
+        />
+      )}
+
+      {/* CPU Cache & TLB Simulator tab */}
+      {activeTab === 'cache' && (
+        <CachePanel
+          getMemAccessLog={getMemAccessLog}
+          accessVersion={snapshot.instructionsExecuted}
+          onClearAccessLog={onClearMemAccessLog}
+          onJumpToLine={onJumpToLine}
+        />
+      )}
+
+      {/* Reverse-Engineering Decompiler / Pseudocode tab */}
+      {activeTab === 'decomp' && (
+        <DecompilerPanel
+          program={program}
+          activeLine={activeSourceLine}
+          onJumpToLine={onJumpToLine}
+        />
+      )}
+
+      {/* Multi-Input Fuzzer & Property Checks tab */}
+      {activeTab === 'fuzz' && (
+        <FuzzerPanel
+          program={program}
+          vfsFiles={vfsFiles}
+          protections={protections}
+          onLoadFuzzCase={onLoadFuzzCase}
+        />
+      )}
+
+      {/* Remote GDB (TCP / WebSocket) tab */}
+      {activeTab === 'remote' && (
+        <RemoteGdbPanel
+          isTauri={isTauri}
+          onGdbRemoteSend={onGdbRemoteSend}
         />
       )}
 
@@ -1426,6 +1528,76 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
                       ))}
                     </tbody>
                   </table>
+                </div>
+              )}
+
+              {elfSymbols.length > 0 && (
+                <div>
+                  <h4 className="mb-1.5 font-semibold text-[var(--text-primary)]">
+                    Symbols (.symtab / .dynsym — {elfSymbols.length})
+                  </h4>
+                  <table className="w-full border-collapse font-mono text-[11px]">
+                    <thead>
+                      <tr className="border-b border-[var(--border-hairline)] text-left text-[var(--text-muted)]">
+                        <th className="py-1 pr-2">Name</th>
+                        <th className="py-1 pr-2">Bind/Type</th>
+                        <th className="py-1 text-right">Address</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {elfSymbols.slice(0, 40).map((sym, i) => (
+                        <tr key={`${sym.name}-${i}`} className="border-b border-[var(--border-hairline)]/40">
+                          <td className="py-1 pr-2 text-[var(--syn-label)] truncate max-w-[160px]">{sym.name}</td>
+                          <td className="py-1 pr-2 text-[var(--text-muted)]">
+                            {sym.bindName}/{sym.typeName}
+                          </td>
+                          <td className="py-1 text-right tabular-nums">{formatHex64(sym.value, 6)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {elfDisasm.length > 0 && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <h4 className="font-semibold text-[var(--text-primary)]">
+                      .text Disassembly ({elfDisasm.length} instr)
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = elfDisasmToRunnableProgram(elfInfo);
+                        const baseName = elfInfo.fileName.replace(/\.[^.]+$/, '') || 'binary';
+                        onLoadElfToEditor(`${baseName}.disasm.asm`, res.source);
+                      }}
+                      className="bg-[var(--accent)] px-2 py-0.5 text-[10.5px] font-medium text-white hover:bg-[var(--accent-hover)] whitespace-nowrap"
+                    >
+                      Load &amp; Step in Emulator
+                    </button>
+                  </div>
+                  <div className="max-h-60 overflow-auto border border-[var(--border-hairline)] bg-[var(--bg-terminal)] p-1.5 font-mono text-[11px] leading-[17px]">
+                    {elfDisasm.map((d, i) => (
+                      <div key={`${d.address}-${i}`}>
+                        {d.symbol && (
+                          <div className="mt-1 text-[var(--syn-label)] font-semibold">
+                            &lt;{d.symbol}&gt;:
+                          </div>
+                        )}
+                        <div className="flex gap-2 whitespace-nowrap">
+                          <span className="text-[var(--text-muted)] tabular-nums">
+                            {formatHex64(d.address, 6)}:
+                          </span>
+                          <span className="w-28 truncate text-[10px] text-[var(--text-muted)]">
+                            {Array.from(d.bytes).map((b) => b.toString(16).padStart(2, '0')).join(' ')}
+                          </span>
+                          <span className="font-medium text-[var(--syn-instr)]">{d.mnemonic}</span>
+                          <span className="text-[var(--text-secondary)]">{d.operands}</span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

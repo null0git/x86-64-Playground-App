@@ -280,6 +280,25 @@ export interface CPUSnapshot {
   estCycles: number;
   traceCount: number;
   fbVersion: number;
+  stdinQueuedBytes: number;
+  stdinEof: boolean;
+  pitTicks: number;
+  keyQueueLen: number;
+}
+
+export interface MemAccessEvent {
+  addr: bigint;
+  size: number;
+  kind: 'r' | 'w';
+  line: number;
+}
+
+export interface ElfSymbolInfo {
+  name: string;
+  value: bigint;
+  size: number;
+  typeName: string;
+  bindName: string;
 }
 
 export interface ElfSectionInfo {
@@ -317,6 +336,7 @@ export interface ElfInfo {
   entryPoint: bigint;
   programHeaders: ElfProgramHeader[];
   sections: ElfSectionInfo[];
+  symbols?: ElfSymbolInfo[];
   rawBytes: Uint8Array;
 }
 

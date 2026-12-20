@@ -26,6 +26,14 @@ Write, assemble, expand macros, execute, step forward/backward, and inspect CPU 
 
 ---
 
+## Credits & Origin
+
+This project started with the goal of **converting the amazing [`robalb/x86-64-playground`](https://github.com/robalb/x86-64-playground) into a full offline cross-platform desktop application** — and then expanding it with additional debugging, analysis, and systems-programming features.
+
+A huge thank you to **[`@robalb`](https://github.com/robalb)** for creating and sharing the original **[x86-64-playground](https://github.com/robalb/x86-64-playground)**!
+
+---
+
 ## Why x86-64 Playground?
 
 Most assembly playgrounds require a remote server, an internet connection, or a heavy Chromium/Electron bundle. **x86-64 Playground** runs the assembler, macro preprocessor, x86-64 emulator, ELF64 builder/parser, and syscall references completely locally with bundled fonts (`Plus Jakarta Sans`, `JetBrains Mono`) and strict offline CSP headers.
@@ -49,21 +57,27 @@ Packaged with **Tauri v2**, it reuses your operating system's native WebView ins
 - Strict assembler validation with live red squiggles/errors, typo suggestions (`mvo` → `mov`), operand legality checks, and dirty-source rebuild guards.
 - Real **Prefix/VEX · REX · Opcode · ModR/M · SIB · Disp · Imm** machine-code encoder with interactive bitfield inspection in the **Encode** tab and an Agner-Fog-inspired cycle estimator.
 - Full NASM-style preprocessor engine with `%include` across tabs, `%macro`/`%endmacro`, `%%local` labels, `%rep`/`%endrep`, `%define`, `%assign`, `%undef`, and conditional assembly.
-- **13 built-in offline example programs** including a 16-bit bootloader (`0x7c00`), a GUI RGBA framebuffer demo (`0x500000`), VFS + AVX2, macros, recursion, and multi-dialect examples.
+- **18 built-in offline example programs** including a 16-bit bootloader (`0x7c00`), GUI RGBA framebuffer demo (`0x500000`), PIT timer & keyboard pixel sprite, cache thrashing vs. stride-1 benchmark, interactive `stdin` uppercase echo, 32-bit `int 0x80` stdin echo, decompiler demo, VFS + AVX2, macros, and recursion.
 
 ### Smart Editor, Autocomplete & Time-Travel Debugging
 - **Autocomplete (`Ctrl+Space`)** for mnemonics, registers, directives, labels, `%macro` names, and symbols, plus inline **`syscall` / `int 0x80` / `int 0x10` / `int 0x16` signature hints** and live register previews.
 - **Inline Ghost Execution Annotations** beside the active line (`; rax → 0x2a  ZF=1`).
 - Go-to-Definition (`Ctrl+Click`), symbol rename (`F2`), execution minimap, coverage gutter, **Run to Cursor (`Ctrl+F10`)**, conditional breakpoints, and read/write **data watchpoints**.
-- **Run (`F5`)**, **Step Into (`F11`)**, **Step Over (`F10`)**, **Step Back / Undo (`Shift+F11`)**, timeline scrubber, **Reset (`Shift+F5`)**, and built-in **GDB** console.
+- **Run (`F5`)**, **Step Into (`F11`)**, **Step Over (`F10`)**, **Step Back / Undo (`Shift+F11`)**, timeline scrubber, **Reset (`Shift+F5`)**, built-in **GDB** console, and **Remote GDB (`GDB-R`)** via direct TCP (Tauri desktop) or WebSocket bridge (`websockify`).
+- Robust UTF-8 byte-accurate **`stdin` queueing + EOF signaling** for both 64-bit `syscall` (`sys_read=0`) and 32-bit `int 0x80` (`sys_read=3`).
 
-### Virtual GUI Display & VGA Text Console
+### Virtual GUI Display, PIT Timer & Keyboard Events
 - **Display** tab renders a live **160×100 RGBA pixel framebuffer (`0x500000`)** with PNG export and an **80×25 VGA text console (`0xB8000`)** — working identically on **Windows, macOS, Linux, and the web**.
+- Connected **virtual PIT timer / clock MMIO (`0x510000` ms, `0x510010` ticks)** and **keyboard queue MMIO (`0x510008` status, `0x510009` key byte)** plus BIOS `int 0x16` / `int 0x1a` support for interactive OS-dev demos and mini-games.
 - Framebuffer writes bypass heatmap/delta tracking so tight graphics loops execute rapidly with minimal RAM.
 
-### Memory Protections, Benchmarks, Trace Diff & Calculator
+### Cache/TLB Simulator, ELF64 Disassembler, Decompiler & Fuzzer
+- **Cache (`Cache` tab)** — Configurable L1/L2 size, line size, associativity, TLB entries, and LRU/FIFO policy with live hit/miss rates, compulsory vs. conflict misses, and clickable per-line thrashing hotspots.
+- **ELF64 Disassembler & Loader (`ELF64` tab)** — Parses `.symtab`/`.dynsym` symbols, disassembles `.text` machine code offline, and provides one-click **Load & Step in Emulator**.
+- **Decompiler (`Decomp` tab)** — Lifts assembled instructions into readable C-like pseudocode (`if`/`do-while`/`syscall`/arithmetic/functions) with click-to-jump source sync and Copy C.
+- **Multi-Input Fuzzer (`Fuzz` tab)** — Runs programs across curated edge cases (`0`, `-1`, `INT64_MAX`, `INT64_MIN`, long buffers, UTF-8, control bytes) plus seeded random inputs to catch crashes, NX/canary/RO faults, and timeouts with one-click **Load**.
 - **Memory Protections & Fault Simulator** (Shield button): toggles for **NX**, **Read-Only `.text`**, **Stack Smashing Guard (shadow return check)**, **ASLR**, and **Unaligned Access Warnings**, reporting crisp `SIGSEGV` / `SIGABRT` / `SIGFPE` faults.
-- **Encode**, **CFG**, **Memory** (live heatmap, snapshot diff, byte patching & undo, shellcode export as hex/C/Python), **Stack** (System V vs. Win64 ABI), **Bits** (clickable 8/16/32/64-bit & IEEE-754 calculator + ALU flag preview), **Bench** (Run A vs. Run B cycle/instruction/byte comparison + pinned **Trace Diff** & `.json`/`.csv` export), **Trace**, **VFS** (`open`/`read`/`write`/`lseek`/`close`/`brk`/`mmap`), **Tests** (inline regression runner), **Macros**, and **ELF64** tabs.
+- **Encode**, **CFG**, **Memory** (live heatmap, snapshot diff, byte patching & undo, shellcode export as hex/C/Python), **Stack** (System V vs. Win64 ABI), **Bits** (clickable 8/16/32/64-bit & IEEE-754 calculator + ALU flag preview), **Bench** (Run A vs. Run B cycle/instruction/byte comparison + pinned **Trace Diff** & `.json`/`.csv` export), **Trace**, **VFS** (`open`/`read`/`write`/`lseek`/`close`/`brk`/`mmap`), **Tests** (inline regression runner), **Macros**, **ELF64**, and **GDB-R** tabs.
 
 ### Project Bundles, HTML Reports & Native Desktop Integration
 - Save or restore an entire workspace (tabs, `%include` files, VFS files, watches, watchpoints, protections) as a single **`.x64proj` bundle**.
@@ -158,8 +172,8 @@ Two workflows are included under `.github/workflows/`:
 
 To cut a release for all operating systems:
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
 Or open **Actions → Release Desktop Installers → Run workflow** to build specific platforms manually without pushing a tag.
 
@@ -224,13 +238,18 @@ Switch the bottom panel to the **GDB** tab to drive the debugger via text comman
 │   │   ├── autocomplete.ts      # Symbol/mnemonic/register completion & syscall/BIOS hints
 │   │   ├── bundle.ts            # .x64proj bundle serializer, CSV trace, & HTML report builder
 │   │   ├── emulator.ts          # Low-RAM VM, protections, VFS, framebuffer/VGA, trace recorder
+│   │   ├── cacheSim.ts          # Configurable L1/L2 CPU cache & D-TLB simulator (LRU/FIFO)
+│   │   ├── decompiler.ts        # Offline C-like AST/pseudocode lifter
 │   │   ├── elf.ts               # ELF64 parser & static executable builder
+│   │   ├── elfDisasm.ts         # ELF64 .symtab resolver, .text disassembler & emulator loader
+│   │   ├── fuzzer.ts            # Curated edge-case & seeded random multi-input fuzzer
+│   │   ├── gdbRemote.ts         # GDB Remote Serial Protocol (RSP) WebSocket/TCP client helpers
 │   │   ├── syscallsLinux.ts     # 374 Linux x86-64 syscalls
 │   │   ├── syscallsWindows.ts   # 215 Windows NT x64 syscalls
-│   │   └── examples.ts          # 13 built-in offline example programs
-│   ├── hooks/                   # Tauri native dialogs/CLI bridge & PWA offline hooks
+│   │   └── examples.ts          # 18 built-in offline example programs
+│   ├── hooks/                   # Tauri native dialogs/CLI/TCP GDB bridge & PWA offline hooks
 │   └── App.tsx                  # Main IDE workspace shell
-├── src-tauri/                   # Tauri v2 native wrapper, OS dialogs, CLI launch & offline CSP
+├── src-tauri/                   # Tauri v2 native wrapper, OS dialogs, CLI launch, TCP GDB proxy & offline CSP
 └── DESKTOP_BUILD.md             # Local packaging & signing guide
 ```
 

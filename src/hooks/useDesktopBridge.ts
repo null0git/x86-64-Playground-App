@@ -29,7 +29,7 @@ export interface RecentFile {
   openedAt: number;
 }
 
-export const CURRENT_APP_VERSION = '1.0.0';
+export const CURRENT_APP_VERSION = '1.1.0';
 const RECENT_FILES_KEY = 'x64_playground_recent_v1';
 const MAX_RECENT_FILES = 8;
 
@@ -104,6 +104,15 @@ export function useDesktopBridge() {
       } catch {
         return null;
       }
+    },
+    [],
+  );
+
+  const gdbRemoteSend = useCallback(
+    async (host: string, port: number, payload: string): Promise<string> => {
+      const invoke = getTauriInvoke();
+      if (!invoke) throw new Error('Direct TCP GDB requires the native desktop app (or use a WebSocket bridge like websockify).');
+      return invoke<string>('gdb_remote_send', { host, port, payload });
     },
     [],
   );
@@ -188,6 +197,7 @@ export function useDesktopBridge() {
     clearLaunchFiles,
     openNativeFile,
     saveNativeFile,
+    gdbRemoteSend,
     updateState,
     checkForUpdates,
     dismissUpdateState: () => setUpdateState({ status: 'idle' }),

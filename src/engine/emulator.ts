@@ -7,6 +7,7 @@ import {
   CpuMode,
   GP_REGISTERS,
   MemoryHeatEntry,
+  MemAccessEvent,
   MemoryProtections,
   MemoryWatchpoint,
   OpenFdInfo,
@@ -191,8 +192,19 @@ export class X64Emulator {
   private instructionsExecuted = 0;
   private syscallsExecuted = 0;
   private stdout = '';
-  private stdinBuffer = '';
+  private stdinBytes: number[] = [];
+  private stdinEof = false;
   private lowRamMode = true;
+
+  // Virtual Hardware Timer (PIT) & Keyboard MMIO (0x510000..0x510018)
+  private keyQueue: number[] = [];
+  private pitStartMs = Date.now();
+  private pitTicks = 0;
+
+  // Bounded memory access log for Cache & TLB simulation
+  private memAccessLog: MemAccessEvent[] = [];
+  private readonly maxMemAccessLog = 8192;
+  private currentExecLine = 0;
 
   // Sparse live memory heatmap, coverage & branch profiler (bounded to stay low-RAM)
   private heatMap = new Map<string, MemoryHeatEntry>();
@@ -290,7 +302,13 @@ export class X64Emulator {
     this.flags = emptyFlags();
     this.addrToIndex.clear();
     this.stdout = '';
-    this.stdinBuffer = stdinStr;
+    this.stdinBytes = Array.from(new TextEncoder().encode(stdinStr));
+    this.stdinEof = false;
+    this.keyQueue = [];
+    this.pitStartMs = Date.now();
+    this.pitTicks = 0;
+    this.memAccessLog = [];
+    this.currentExecLine = 0;
     this.exitCode = null;
     this.lastError = null;
     this.lastBreakpointNote = null;
@@ -482,10 +500,53 @@ export class X64Emulator {
   }
 
   public appendStdin(text: string): void {
-    this.stdinBuffer += text;
+    const encoded = new TextEncoder().encode(text);
+    for (let i = 0; i < encoded.length; i++) this.stdinBytes.push(encoded[i]);
+    this.stdinEof = false;
     if (this.status === 'waiting_input') {
       this.status = 'paused';
     }
+  }
+
+  public sendStdinEof(): void {
+    this.stdinEof = true;
+    if (this.status === 'waiting_input') {
+      this.status = 'paused';
+    }
+  }
+
+  public clearStdin(): void {
+    this.stdinBytes = [];
+    this.stdinEof = false;
+  }
+
+  public pushKey(code: number): void {
+    const b = code & 0xff;
+    if (this.keyQueue.length < 128) this.keyQueue.push(b);
+    // Also feed BIOS int 0x16 / waiting stdin seamlessly
+    if (this.status === 'waiting_input') {
+      this.stdinBytes.push(b);
+      this.status = 'paused';
+    }
+  }
+
+  public getKeyQueueLen(): number {
+    return this.keyQueue.length;
+  }
+
+  public getMemAccessLog(): MemAccessEvent[] {
+    return this.memAccessLog;
+  }
+
+  public clearMemAccessLog(): void {
+    this.memAccessLog = [];
+  }
+
+  private recordMemAccess(addr: bigint, size: number, kind: 'r' | 'w'): void {
+    if (this.memAccessLog.length >= this.maxMemAccessLog) {
+      this.memAccessLog.shift();
+    }
+    this.memAccessLog.push({ addr, size, kind, line: this.currentExecLine });
   }
 
   public setProtections(prot: MemoryProtections): void {
@@ -650,6 +711,23 @@ export class X64Emulator {
   }
 
   public readMem(addr: bigint, size: 8 | 16 | 32 | 64): bigint {
+    // Hardware MMIO: PIT timer & Keyboard buffer (0x510000..0x510018)
+    if (addr >= 0x510000n && addr < 0x510018n) {
+      if (addr === 0x510000n) {
+        return BigInt.asUintN(size, BigInt(Date.now() - this.pitStartMs));
+      }
+      if (addr === 0x510008n) {
+        return this.keyQueue.length > 0 ? 1n : 0n;
+      }
+      if (addr === 0x510009n) {
+        const k = this.keyQueue.shift() ?? 0;
+        return BigInt(k);
+      }
+      if (addr === 0x510010n) {
+        return BigInt.asUintN(size, BigInt(this.pitTicks));
+      }
+      return 0n;
+    }
     if (addr === 0n && this.protections.nx) {
       this.lastFault = 'SIGSEGV: Null pointer dereference on read (0x0).';
       throw new Error(this.lastFault);
@@ -660,6 +738,7 @@ export class X64Emulator {
     }
     this.memReadBytes += n;
     this.stepMemReads += n;
+    this.recordMemAccess(addr, n, 'r');
     let val = 0n;
     for (let i = 0; i < n; i++) {
       const target = addr + BigInt(i);
@@ -686,12 +765,21 @@ export class X64Emulator {
       this.lastFault = `SIGSEGV: Write to read-only .text section at 0x${addr.toString(16)}.`;
       throw new Error(this.lastFault);
     }
+    // Hardware MMIO writes (clear keyboard buffer or reset timer)
+    if (addr >= 0x510000n && addr < 0x510018n) {
+      if (addr === 0x510008n || addr === 0x510009n) this.keyQueue = [];
+      else if (addr === 0x510010n) this.pitTicks = 0;
+      return;
+    }
     const n = size / 8;
     if (this.protections.unalignedWarn && n > 1 && addr % BigInt(n) !== 0n && this.warnings.length < 20) {
       this.warnings.push(`Unaligned ${size}-bit write at 0x${addr.toString(16)}`);
     }
     this.memWriteBytes += n;
     this.stepMemWrites += n;
+    if (addr < FB_BASE || addr >= FB_BASE + BigInt(FB_BYTES)) {
+      this.recordMemAccess(addr, n, 'w');
+    }
     let v = BigInt.asUintN(size, val);
     let touchedDisplay = false;
     for (let i = 0; i < n; i++) {
@@ -948,13 +1036,27 @@ export class X64Emulator {
     const num = Number(this.regs.rax);
 
     if (isInt80) {
-      if (num === 4) {
+      if (num === 3) {
+        // 32-bit read(ebx=fd, ecx=buf, edx=count)
+        const count = Math.min(Number(this.regs.rdx), 65536);
+        if (this.stdinBytes.length === 0) {
+          if (this.stdinEof) {
+            this.regs.rax = 0n;
+            return;
+          }
+          this.status = 'waiting_input';
+          return;
+        }
+        const slice = this.stdinBytes.splice(0, count);
+        this.writeBytes(this.regs.rcx, new Uint8Array(slice));
+        this.regs.rax = BigInt(slice.length);
+      } else if (num === 4) {
         // 32-bit write(ebx, ecx, edx)
         const count = Math.min(Number(this.regs.rdx), 65536);
         const bytes = this.readBytes(this.regs.rcx, count);
         for (let i = 0; i < Math.min(count, 256); i++) this.recordHeat(this.regs.rcx + BigInt(i), 'r');
         this.stdout += new TextDecoder().decode(bytes);
-        this.regs.rax = this.regs.rdx;
+        this.regs.rax = BigInt(count);
       } else if (num === 1) {
         this.exitCode = Number(this.regs.rbx & 0xffn);
         this.status = 'exited';
@@ -981,15 +1083,17 @@ export class X64Emulator {
           this.regs.rax = BigInt(slice.length);
           break;
         }
-        if (this.stdinBuffer.length === 0) {
+        if (this.stdinBytes.length === 0) {
+          if (this.stdinEof) {
+            this.regs.rax = 0n;
+            break;
+          }
           this.status = 'waiting_input';
           return;
         }
-        const chunk = this.stdinBuffer.slice(0, count);
-        this.stdinBuffer = this.stdinBuffer.slice(count);
-        const bytes = new TextEncoder().encode(chunk);
-        this.writeBytes(this.regs.rsi, bytes);
-        this.regs.rax = BigInt(bytes.length);
+        const slice = this.stdinBytes.splice(0, count);
+        this.writeBytes(this.regs.rsi, new Uint8Array(slice));
+        this.regs.rax = BigInt(slice.length);
         break;
       }
       case 1: {
@@ -1134,6 +1238,7 @@ export class X64Emulator {
 
     const instr = this.program.instructions[idx];
     const m = instr.mnemonic.toLowerCase();
+    this.currentExecLine = instr.sourceLine;
 
     // Truncate redo tail if executing a new step from an earlier scrubbed frame
     if (this.historyCursor < this.history.length) {
@@ -1905,6 +2010,11 @@ export class X64Emulator {
         case 'int': {
           if (d?.imm === 0x80n) {
             this.executeSyscall(true);
+            if ((this.status as RunStatus) === 'waiting_input') {
+              this.activeDeltas = null;
+              this.trackingHeat = false;
+              return false;
+            }
           } else if (d?.imm === 0x10n) {
             // BIOS video teletype interrupt (ah = 0x0E prints al)
             const ah = (this.regs.rax >> 8n) & 0xffn;
@@ -1918,16 +2028,36 @@ export class X64Emulator {
             }
             this.syscallsExecuted++;
           } else if (d?.imm === 0x16n) {
-            // BIOS keyboard wait
-            if (this.stdinBuffer.length === 0) {
-              this.status = 'waiting_input';
-              this.activeDeltas = null;
-              this.trackingHeat = false;
-              return false;
+            const ah = (this.regs.rax >> 8n) & 0xffn;
+            if (ah === 0x01n) {
+              // Non-blocking keyboard status check: ZF=1 if no key, ZF=0 & AL=key if waiting
+              if (this.keyQueue.length > 0) {
+                this.flags.zf = false;
+                this.regs.rax = (this.regs.rax & ~0xffn) | BigInt(this.keyQueue[0]);
+              } else {
+                this.flags.zf = true;
+              }
+            } else {
+              // Blocking BIOS keyboard wait (ah=0x00)
+              const k = this.keyQueue.length > 0 ? this.keyQueue.shift()! : this.stdinBytes.shift();
+              if (k === undefined) {
+                if (this.stdinEof) {
+                  this.regs.rax = this.regs.rax & ~0xffn;
+                } else {
+                  this.status = 'waiting_input';
+                  this.activeDeltas = null;
+                  this.trackingHeat = false;
+                  return false;
+                }
+              } else {
+                this.regs.rax = (this.regs.rax & ~0xffn) | BigInt(k & 0xff);
+              }
             }
-            const code = this.stdinBuffer.charCodeAt(0);
-            this.stdinBuffer = this.stdinBuffer.slice(1);
-            this.regs.rax = (this.regs.rax & ~0xffn) | BigInt(code & 0xff);
+          } else if (d?.imm === 0x1an) {
+            // BIOS Real-Time / PIT timer ticks (ah=0x00 -> cx:dx)
+            const t = BigInt(this.pitTicks);
+            this.regs.rcx = (this.regs.rcx & ~0xffffn) | ((t >> 16n) & 0xffffn);
+            this.regs.rdx = (this.regs.rdx & ~0xffffn) | (t & 0xffffn);
           } else if (d?.imm === 3n) {
             this.status = 'paused';
           }
@@ -1997,6 +2127,7 @@ export class X64Emulator {
       }
 
       this.instructionsExecuted++;
+      if (this.instructionsExecuted % 64 === 0) this.pitTicks++;
       this.estCycles += instr.estCycles ?? 1;
       this.opcodeCounts.set(m, (this.opcodeCounts.get(m) ?? 0) + 1);
       if (this.status === 'ready') this.status = 'paused';
@@ -2325,6 +2456,10 @@ export class X64Emulator {
       estCycles: this.estCycles,
       traceCount: this.traceEntries.length,
       fbVersion: this.fbVersion,
+      stdinQueuedBytes: this.stdinBytes.length,
+      stdinEof: this.stdinEof,
+      pitTicks: this.pitTicks,
+      keyQueueLen: this.keyQueue.length,
     };
   }
 }

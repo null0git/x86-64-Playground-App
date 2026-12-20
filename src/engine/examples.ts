@@ -575,4 +575,268 @@ _start:
     syscall
 `,
   },
+  {
+    id: 'cache-thrash',
+    title: 'Cache Thrashing vs Stride-1',
+    category: 'Performance',
+    dialect: 'nasm',
+    args: '',
+    description: 'Walks a .bss buffer with stride-64 (conflict/compulsory misses) then stride-1 (spatial locality). Open Cache tab to inspect L1/L2/TLB misses.',
+    code: `section .bss
+    arr resb 4096
+
+section .text
+global _start
+
+_start:
+    lea     rsi, [arr]
+    ; Pass 1: Stride-64 (touches a new cache line every iteration)
+    xor     rcx, rcx
+.strided:
+    mov     rax, rcx
+    shl     rax, 6              ; offset = i * 64
+    and     rax, 0xfff          ; wrap inside 4KB buffer
+    mov     byte [rsi + rax], cl
+    inc     rcx
+    cmp     rcx, 64
+    jl      .strided
+
+    ; Pass 2: Stride-1 (high spatial locality inside each 64B line)
+    xor     rcx, rcx
+    xor     rdx, rdx
+.sequential:
+    movzx   rax, byte [rsi + rcx]
+    add     rdx, rax
+    inc     rcx
+    cmp     rcx, 64
+    jl      .sequential
+
+    mov     rax, 60
+    mov     rdi, rdx
+    and     rdi, 0x7f
+    syscall
+`,
+  },
+  {
+    id: 'interactive-input',
+    title: 'Interactive Stdin Uppercase Echo',
+    category: 'I/O',
+    dialect: 'nasm',
+    args: '',
+    stdin: 'hello x86-64!\n',
+    description: 'Reads UTF-8 bytes from stdin via sys_read, converts ASCII lowercase to uppercase, and echoes the result back until EOF.',
+    code: `section .data
+    prompt  db "Type text (or press EOF):", 10
+    plen    equ $ - prompt
+
+section .bss
+    buf     resb 128
+
+section .text
+global _start
+
+_start:
+    mov     rax, 1              ; sys_write
+    mov     rdi, 1              ; stdout
+    lea     rsi, [prompt]
+    mov     rdx, plen
+    syscall
+
+.read_loop:
+    mov     rax, 0              ; sys_read
+    mov     rdi, 0              ; stdin
+    lea     rsi, [buf]
+    mov     rdx, 128
+    syscall
+    cmp     rax, 0
+    jle     .done               ; 0 = EOF
+
+    mov     r8, rax             ; save bytes read
+    mov     rcx, r8             ; loop counter
+    lea     rsi, [buf]
+.upper:
+    mov     al, byte [rsi]
+    cmp     al, 'a'
+    jl      .next
+    cmp     al, 'z'
+    jg      .next
+    sub     al, 32
+    mov     byte [rsi], al
+.next:
+    inc     rsi
+    dec     rcx
+    jnz     .upper
+
+    mov     rdx, r8             ; write exact byte count read
+    mov     rax, 1              ; sys_write
+    mov     rdi, 1              ; stdout
+    lea     rsi, [buf]
+    syscall
+    jmp     .read_loop
+
+.done:
+    mov     rax, 60
+    xor     rdi, rdi
+    syscall
+`,
+  },
+  {
+    id: 'pit-timer-game',
+    title: 'PIT Timer & Keyboard Pixel Sprite',
+    category: 'Graphics',
+    dialect: 'nasm',
+    args: '',
+    description: 'Reads the virtual PIT timer (0x510010) and keyboard queue (0x510008/0x510009) while animating a bright sprite in the 160x100 Display framebuffer.',
+    code: `section .text
+global _start
+
+_start:
+    mov     r8, 40              ; sprite x
+    mov     r9, 44              ; sprite y
+    mov     r10, 0              ; frame counter
+
+.frame:
+    ; Check keyboard MMIO status (0x510008)
+    mov     rax, 0x510008
+    movzx   rcx, byte [rax]
+    test    rcx, rcx
+    jz      .no_key
+    mov     rax, 0x510009       ; pop key byte
+    movzx   rbx, byte [rax]
+    cmp     bl, 'a'
+    je      .left
+    cmp     bl, 'd'
+    je      .right
+    cmp     bl, 'w'
+    je      .up
+    cmp     bl, 's'
+    je      .down
+    jmp     .no_key
+.left:  sub r8, 4
+    jmp     .no_key
+.right: add r8, 4
+    jmp     .no_key
+.up:    sub r9, 4
+    jmp     .no_key
+.down:  add r9, 4
+
+.no_key:
+    ; Advance x slightly based on PIT tick counter (0x510010)
+    mov     rax, 0x510010
+    mov     rcx, qword [rax]
+    and     rcx, 0x3f
+    mov     r11, r8
+    add     r11, rcx
+    and     r11, 0x7f
+
+    ; Draw 12x12 cyan-green block at (r11, r9)
+    xor     rdx, rdx            ; dy
+.dy_loop:
+    mov     rax, r9
+    add     rax, rdx
+    imul    rax, 160
+    add     rax, r11
+    shl     rax, 2
+    add     rax, 0x500000
+    xor     rbx, rbx            ; dx
+.dx_loop:
+    mov     dword [rax], 0xff5ce1a8
+    add     rax, 4
+    inc     rbx
+    cmp     rbx, 12
+    jl      .dx_loop
+    inc     rdx
+    cmp     rdx, 12
+    jl      .dy_loop
+
+    inc     r10
+    cmp     r10, 4
+    jl      .frame
+
+    mov     rax, 60
+    mov     rdi, r10
+    syscall
+`,
+  },
+  {
+    id: 'i386-hello-stdin',
+    title: '32-bit Linux int 0x80 Stdin Echo',
+    category: 'OS Dev',
+    dialect: 'nasm',
+    args: '',
+    stdin: 'i386 works!\n',
+    description: 'Uses [bits 32] legacy Linux int 0x80 syscalls (sys_write=4, sys_read=3, sys_exit=1) to read from stdin and echo back.',
+    code: `[bits 32]
+section .data
+    prefix  db "Echo: "
+    plen    equ $ - prefix
+
+section .bss
+    inbuf   resb 64
+
+section .text
+global _start
+
+_start:
+    mov     eax, 3              ; sys_read (i386)
+    mov     ebx, 0              ; stdin
+    lea     ecx, [inbuf]
+    mov     edx, 64
+    int     0x80
+    mov     esi, eax            ; save bytes read
+
+    mov     eax, 4              ; sys_write (i386)
+    mov     ebx, 1              ; stdout
+    lea     ecx, [prefix]
+    mov     edx, plen
+    int     0x80
+
+    mov     eax, 4
+    mov     ebx, 1
+    lea     ecx, [inbuf]
+    mov     edx, esi
+    int     0x80
+
+    mov     eax, 1              ; sys_exit (i386)
+    xor     ebx, ebx
+    int     0x80
+`,
+  },
+  {
+    id: 'decompiler-demo',
+    title: 'Decompiler / Pseudocode Demo',
+    category: 'Basics',
+    dialect: 'nasm',
+    args: '',
+    description: 'Clean helper functions with conditionals and a loop that lift neatly into C-like pseudocode in the Decomp tab.',
+    code: `section .text
+global _start
+
+clamp_sum:
+    push    rbp
+    mov     rbp, rsp
+    xor     rax, rax            ; sum = 0
+    mov     rcx, 1              ; i = 1
+.loop:
+    add     rax, rcx
+    inc     rcx
+    cmp     rcx, rdi
+    jle     .loop
+    cmp     rax, rsi
+    jle     .ret_ok
+    mov     rax, rsi
+.ret_ok:
+    pop     rbp
+    ret
+
+_start:
+    mov     rdi, 10             ; n = 10 -> sum 1..10 = 55
+    mov     rsi, 42             ; max = 42
+    call    clamp_sum
+    mov     rdi, rax
+    mov     rax, 60             ; sys_exit(42)
+    syscall
+`,
+  },
 ];
+

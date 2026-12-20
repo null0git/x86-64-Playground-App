@@ -11,6 +11,7 @@ interface ConsolePanelProps {
   diagnostics: Diagnostic[];
   stdinQueue: string;
   onSendStdin: (text: string) => void;
+  onSendEof?: () => void;
   onClearOutput: () => void;
   gdbLog: string[];
   onRunGdbCommand: (cmd: string) => void;
@@ -24,6 +25,7 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
   diagnostics,
   stdinQueue,
   onSendStdin,
+  onSendEof,
   onClearOutput,
   gdbLog,
   onRunGdbCommand,
@@ -31,6 +33,10 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
 }) => {
   const [stdinDraft, setStdinDraft] = useState(stdinQueue);
   const [gdbDraft, setGdbDraft] = useState('');
+
+  React.useEffect(() => {
+    setStdinDraft(stdinQueue);
+  }, [stdinQueue]);
 
   const errorCount = diagnostics.filter((d) => d.severity === 'error').length + (snapshot.lastFault ? 1 : 0);
   const warnCount = diagnostics.filter((d) => d.severity === 'warning').length + snapshot.warnings.length;
@@ -147,14 +153,34 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
           >
             <span className="font-mono text-[11px] text-[var(--text-muted)] whitespace-nowrap">
               stdin
+              {snapshot.stdinQueuedBytes > 0 && (
+                <span className="ml-1 text-[10px] text-emerald-400">({snapshot.stdinQueuedBytes}B)</span>
+              )}
+              {snapshot.stdinEof && (
+                <span className="ml-1 text-[10px] text-amber-400">(EOF)</span>
+              )}
             </span>
             <input
               type="text"
               value={stdinDraft}
               onChange={(e) => setStdinDraft(e.target.value)}
-              placeholder="Send input for sys_read (fd 0)..."
+              placeholder={
+                snapshot.status === 'waiting_input'
+                  ? 'Program waiting for input — type & press Enter...'
+                  : 'Queue input for sys_read (fd 0) / int 0x80...'
+              }
               className="flex-1 bg-transparent font-mono text-xs text-[var(--text-primary)] outline-none placeholder:text-[var(--text-muted)]"
             />
+            {onSendEof && (
+              <button
+                type="button"
+                onClick={onSendEof}
+                title="Send EOF (0 bytes) to terminate sys_read loops"
+                className="border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] whitespace-nowrap"
+              >
+                EOF
+              </button>
+            )}
             <button
               type="submit"
               className="inline-flex items-center gap-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] whitespace-nowrap"
