@@ -66,6 +66,28 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
 
+      - name: Validate release tag points to latest main
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git fetch origin main:refs/remotes/origin/main
+
+          TAG_SHA="$(git rev-parse HEAD)"
+          MAIN_SHA="$(git rev-parse origin/main)"
+
+          echo "Tag commit:  $TAG_SHA"
+          echo "Main commit: $MAIN_SHA"
+
+          if [[ "$TAG_SHA" != "$MAIN_SHA" ]]; then
+            echo "::error::Release tag points to an outdated commit."
+            echo "::error::Create a new tag from the latest main commit."
+            exit 1
+          fi
+
+          echo "Release tag is up to date."
+
       - name: Resolve version & build matrix
         id: meta
         shell: bash
@@ -115,7 +137,7 @@ jobs:
           SHORT_SHA="$(git rev-parse --short HEAD)"
           echo "version=${RAW_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
-          echo "commit_sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "commit_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
           echo "is_prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
           echo "matrix=${MATRIX}" >> "${GITHUB_OUTPUT}"
 

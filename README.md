@@ -57,14 +57,21 @@ Packaged with **Tauri v2**, it reuses your operating system's native WebView ins
 - Strict assembler validation with live red squiggles/errors, typo suggestions (`mvo` → `mov`), operand legality checks, and dirty-source rebuild guards.
 - Real **Prefix/VEX · REX · Opcode · ModR/M · SIB · Disp · Imm** machine-code encoder with interactive bitfield inspection in the **Encode** tab and an Agner-Fog-inspired cycle estimator.
 - Full NASM-style preprocessor engine with `%include` across tabs, `%macro`/`%endmacro`, `%%local` labels, `%rep`/`%endrep`, `%define`, `%assign`, `%undef`, and conditional assembly.
-- **18 built-in offline example programs** including a 16-bit bootloader (`0x7c00`), GUI RGBA framebuffer demo (`0x500000`), PIT timer & keyboard pixel sprite, cache thrashing vs. stride-1 benchmark, interactive `stdin` uppercase echo, 32-bit `int 0x80` stdin echo, decompiler demo, VFS + AVX2, macros, and recursion.
+- **21 built-in offline example programs** including **3 interactive hardware demos** (LEDs/RGB/7-Seg/LCD, OLED/Motors/Buzzer/I²C EEPROM, Buttons/Switches/Keypad/ADC), a 16-bit bootloader (`0x7c00`), GUI RGBA framebuffer demo (`0x500000`), PIT timer & keyboard pixel sprite, cache thrashing vs. stride-1 benchmark, interactive `stdin` uppercase echo, 32-bit `int 0x80` stdin echo, decompiler demo, VFS + AVX2, macros, and recursion.
 
 ### Smart Editor, Autocomplete & Time-Travel Debugging
 - **Autocomplete (`Ctrl+Space`)** for mnemonics, registers, directives, labels, `%macro` names, and symbols, plus inline **`syscall` / `int 0x80` / `int 0x10` / `int 0x16` signature hints** and live register previews.
 - **Inline Ghost Execution Annotations** beside the active line (`; rax → 0x2a  ZF=1`).
 - Go-to-Definition (`Ctrl+Click`), symbol rename (`F2`), execution minimap, coverage gutter, **Run to Cursor (`Ctrl+F10`)**, conditional breakpoints, and read/write **data watchpoints**.
-- **Run (`F5`)**, **Step Into (`F11`)**, **Step Over (`F10`)**, **Step Back / Undo (`Shift+F11`)**, timeline scrubber, **Reset (`Shift+F5`)**, built-in **GDB** console, and **Remote GDB (`GDB-R`)** via direct TCP (Tauri desktop) or WebSocket bridge (`websockify`).
+- **Run (`F5`)**, **Step Into (`F11`)**, **Step Over (`F10`)**, **Step Back / Undo (`Shift+F11`)**, timeline scrubber, **Reset (`Shift+F5`)**, built-in **GDB** console, and **Remote GDB (`GDB-R`)** featuring a **native Tauri RSP TCP Server** (attach external `gdb -ex "target remote 127.0.0.1:1234"` directly to the live emulator), TCP client (`gdbserver`/QEMU), and WebSocket bridge (`websockify`).
 - Robust UTF-8 byte-accurate **`stdin` queueing + EOF signaling** for both 64-bit `syscall` (`sys_read=0`) and 32-bit `int 0x80` (`sys_read=3`).
+
+### Virtual Hardware & Embedded Lab (`Board` tab — MMIO `0x520000..0x5207FF` & `in`/`out` Ports)
+- Full **x86 `in` / `out` instruction encoding & execution** alongside memory-mapped I/O.
+- **Input Hardware:** 8 momentary push buttons (`0x520000` / port `0x60`), 8 toggle DIP switches (`0x520001` / port `0x61`), 4×4 calculator hex keypad (`0x520002..05`), 12-bit/8-bit potentiometer ADC (`0x520010..12`), and temperature/light/ultrasonic sensors (`0x520014..16`) with live sine-wave generator toggle.
+- **Lights & Classic Displays:** 8-LED bar (`0x520020` / port `0x80`), PWM RGB LED (`0x520021..23`), 4-digit 7-segment display (`0x520030..36`, raw segments or auto hex), 16×2 HD44780 character LCD (`0x520040..6F`, green/blue backlight), and 128×64 SSD1306 monochrome OLED (`0x520400..7FF`, cyan/amber/green/white themes).
+- **Sound, Motion & Actuators:** Web Audio piezo buzzer / PC speaker (`0x520080..82` / ports `0x42..43`), servo motor gauge (`0x520090`), 4-phase stepper motor (`0x520091`), and H-bridge DC motor wheel with PWM RPM (`0x520092..93`).
+- **Buses, Comms & Instruments:** UART COM1 serial console (`0x3F8` / `0x5200A0..A2`, loopback + hex/ASCII), I²C/SPI virtual bus log + 24LCxx 256B EEPROM + RTC clock (`0x5200B0..BA`), 8-channel **Logic Analyzer** timing diagram, and **Watchdog Timer + IRQ0–3 lines** (`0x5200C0..C5`).
 
 ### Virtual GUI Display, PIT Timer & Keyboard Events
 - **Display** tab renders a live **160×100 RGBA pixel framebuffer (`0x500000`)** with PNG export and an **80×25 VGA text console (`0xB8000`)** — working identically on **Windows, macOS, Linux, and the web**.
@@ -77,7 +84,7 @@ Packaged with **Tauri v2**, it reuses your operating system's native WebView ins
 - **Decompiler (`Decomp` tab)** — Lifts assembled instructions into readable C-like pseudocode (`if`/`do-while`/`syscall`/arithmetic/functions) with click-to-jump source sync and Copy C.
 - **Multi-Input Fuzzer (`Fuzz` tab)** — Runs programs across curated edge cases (`0`, `-1`, `INT64_MAX`, `INT64_MIN`, long buffers, UTF-8, control bytes) plus seeded random inputs to catch crashes, NX/canary/RO faults, and timeouts with one-click **Load**.
 - **Memory Protections & Fault Simulator** (Shield button): toggles for **NX**, **Read-Only `.text`**, **Stack Smashing Guard (shadow return check)**, **ASLR**, and **Unaligned Access Warnings**, reporting crisp `SIGSEGV` / `SIGABRT` / `SIGFPE` faults.
-- **Encode**, **CFG**, **Memory** (live heatmap, snapshot diff, byte patching & undo, shellcode export as hex/C/Python), **Stack** (System V vs. Win64 ABI), **Bits** (clickable 8/16/32/64-bit & IEEE-754 calculator + ALU flag preview), **Bench** (Run A vs. Run B cycle/instruction/byte comparison + pinned **Trace Diff** & `.json`/`.csv` export), **Trace**, **VFS** (`open`/`read`/`write`/`lseek`/`close`/`brk`/`mmap`), **Tests** (inline regression runner), **Macros**, **ELF64**, and **GDB-R** tabs.
+- **Encode**, **CFG**, **Memory** (live heatmap, snapshot diff, byte patching & undo, shellcode export as hex/C/Python), **Stack** (System V vs. Win64 ABI), **Bits** (clickable 8/16/32/64-bit & IEEE-754 calculator + ALU flag preview), **Bench** (Run A vs. Run B cycle/instruction/byte comparison + pinned **Trace Diff** & `.json`/`.csv` export), **Trace**, **VFS** (`open`/`read`/`write`/`lseek`/`close`/`brk`/`mmap`), **Tests** (inline regression runner), **Macros**, **ELF64**, **Board**, and **GDB-R** tabs.
 
 ### Project Bundles, HTML Reports & Native Desktop Integration
 - Save or restore an entire workspace (tabs, `%include` files, VFS files, watches, watchpoints, protections) as a single **`.x64proj` bundle**.
@@ -95,7 +102,7 @@ Packaged with **Tauri v2**, it reuses your operating system's native WebView ins
 
 ## Screenshots
 
-> The real captured screenshots below show the core IDE layout and reference panels. To refresh them locally with the newest tabs (`Encode`, `Display`, `Bits`, `Bench`), run the app with `npm run dev` and capture screenshots in your browser or Playwright.
+> The 9 real screenshots below capture the running application. This build environment does not have a headless browser (`chromium`/`playwright`) to auto-generate fresh PNGs for the newest tabs — to add real captures for **Board**, **Display**, **Cache**, **Decomp**, **Fuzz**, **Encode**, **Bits**, **Bench**, and **GDB-R**, run `npm run dev` locally and save screenshots into `docs/screenshots/`.
 
 | Live Memory Heatmap & Data Inspector | Macro Preprocessor Output (`%macro` / `%rep`) |
 | :---: | :---: |
@@ -106,6 +113,14 @@ Packaged with **Tauri v2**, it reuses your operating system's native WebView ins
 | ![Linux Syscall Reference](docs/screenshots/05-syscall-reference.png) | ![Windows NT Syscall Reference](docs/screenshots/05b-windows-syscalls.png) |
 | **ELF64 Binary Inspector & Exporter** | **Light Theme** |
 | ![ELF64 Inspector](docs/screenshots/07-elf64-inspector.png) | ![Light Theme](docs/screenshots/08-light-theme.png) |
+
+**Suggested local captures to add next under `docs/screenshots/`:**
+- `09-hardware-board.png` — Run *Hardware: LEDs, 7-Seg & 16×2 LCD* or *Hardware: OLED, Motors & I²C EEPROM* with the **Board** tab open
+- `10-cache-tlb-sim.png` — Run *Cache Thrashing vs Stride-1* with the **Cache** tab open
+- `11-decompiler-pseudocode.png` — Open *Decompiler / Pseudocode Demo* on the **Decomp** tab
+- `12-fuzzer-checks.png` — Click **Run Fuzzer** on the **Fuzz** tab
+- `13-remote-gdb-server.png` — Open the **GDB-R** tab in **RSP Server** mode
+- `14-display-framebuffer.png` — Run *GUI Framebuffer Graphics (0x500000)* or *PIT Timer & Keyboard Pixel Sprite* on the **Display** tab
 
 ---
 
@@ -230,26 +245,27 @@ Switch the bottom panel to the **GDB** tab to drive the debugger via text comman
 ├── public/                      # Offline app icons & SVG mark
 ├── scripts/                     # Local Windows/macOS/Linux build scripts
 ├── src/
-│   ├── components/              # Editor, Registers, Memory/Heatmap, Encode, Display, Bits, Bench, CFG, VFS, Tests, Console, Modals
+│   ├── components/              # Editor, Registers, Memory, Board, Encode, Display, Cache, Decomp, Fuzz, Bits, Bench, CFG, VFS, Tests, RemoteGdb, Console, Modals
 │   ├── engine/
 │   │   ├── preprocessor.ts      # NASM %macro, %rep, %include, %define, %ifdef, %%local labels
-│   │   ├── encoder.ts           # Real x86-64/32/16 REX/ModR/M/SIB/VEX encoder & cycle estimator
+│   │   ├── encoder.ts           # Real x86-64/32/16 REX/ModR/M/SIB/VEX/in/out encoder & cycle estimator
 │   │   ├── assembler.ts         # Multi-dialect x86-64/32/16 assembler with strict validation
 │   │   ├── autocomplete.ts      # Symbol/mnemonic/register completion & syscall/BIOS hints
 │   │   ├── bundle.ts            # .x64proj bundle serializer, CSV trace, & HTML report builder
-│   │   ├── emulator.ts          # Low-RAM VM, protections, VFS, framebuffer/VGA, trace recorder
+│   │   ├── emulator.ts          # Low-RAM VM, protections, VFS, framebuffer/VGA, I/O ports, trace recorder
+│   │   ├── peripherals.ts       # Virtual Hardware Lab (LEDs, 7-seg, LCD, OLED, keypad, ADC, motors, UART, I2C/SPI, logic analyzer, WDT/IRQ)
 │   │   ├── cacheSim.ts          # Configurable L1/L2 CPU cache & D-TLB simulator (LRU/FIFO)
 │   │   ├── decompiler.ts        # Offline C-like AST/pseudocode lifter
 │   │   ├── elf.ts               # ELF64 parser & static executable builder
 │   │   ├── elfDisasm.ts         # ELF64 .symtab resolver, .text disassembler & emulator loader
 │   │   ├── fuzzer.ts            # Curated edge-case & seeded random multi-input fuzzer
-│   │   ├── gdbRemote.ts         # GDB Remote Serial Protocol (RSP) WebSocket/TCP client helpers
+│   │   ├── gdbRemote.ts         # GDB Remote Serial Protocol (RSP) server handler & WebSocket/TCP client helpers
 │   │   ├── syscallsLinux.ts     # 374 Linux x86-64 syscalls
 │   │   ├── syscallsWindows.ts   # 215 Windows NT x64 syscalls
-│   │   └── examples.ts          # 18 built-in offline example programs
-│   ├── hooks/                   # Tauri native dialogs/CLI/TCP GDB bridge & PWA offline hooks
+│   │   └── examples.ts          # 21 built-in offline example programs
+│   ├── hooks/                   # Tauri native dialogs/CLI/TCP GDB server & client bridge & PWA offline hooks
 │   └── App.tsx                  # Main IDE workspace shell
-├── src-tauri/                   # Tauri v2 native wrapper, OS dialogs, CLI launch, TCP GDB proxy & offline CSP
+├── src-tauri/                   # Tauri v2 native wrapper, OS dialogs, CLI launch, full TCP GDB RSP server & offline CSP
 └── DESKTOP_BUILD.md             # Local packaging & signing guide
 ```
 
