@@ -1,16 +1,81 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
+import {execSync} from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+const KILLSWITCH_SW = `// X64_TAURI_SW_KILLSWITCH
+// Replaces any previously cached Workbox Service Worker in native Tauri WebViews.
+// Clears old CacheStorage entries and unregisters itself without touching localStorage.
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    try {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((key) => caches.delete(key)));
+    } catch {
+      // ignore CacheStorage cleanup errors
+    }
+    try {
+      await self.registration.unregister();
+    } catch {
+      // ignore unregister errors
+    }
+    try {
+      const clients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+      for (const client of clients) {
+        await client.navigate(client.url);
+      }
+    } catch {
+      // ignore navigation errors
+    }
+  })());
+});
+`;
+
+function tryGit(cmd: string): string {
+  try {
+    return execSync(cmd, {stdio: ['ignore', 'pipe', 'ignore']}).toString().trim();
+  } catch {
+    return '';
+  }
+}
+
+function resolveBuildInfo(isTauriBuild: boolean) {
+  const pkgPath = path.resolve(__dirname, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {version?: string};
+  const version = process.env.VITE_BUILD_VERSION?.trim() || pkg.version || '0.0.0';
+  const sha = process.env.VITE_BUILD_SHA?.trim() || tryGit('git rev-parse HEAD') || 'local';
+  const shortSha = sha === 'local' ? 'local' : sha.slice(0, 7);
+  const tag =
+    process.env.VITE_BUILD_TAG?.trim() ||
+    tryGit('git describe --tags --exact-match') ||
+    'dev';
+  const builtAt = process.env.VITE_BUILD_TIME?.trim() || new Date().toISOString();
+  const target: 'tauri' | 'web' = isTauriBuild ? 'tauri' : 'web';
+  return {version, sha, shortSha, tag, builtAt, target};
+}
+
 export default defineConfig(() => {
+  const isTauriBuild = Boolean(
+    process.env.TAURI_ENV_PLATFORM || process.env.VITE_TAURI_BUILD === '1',
+  );
+  const buildInfo = resolveBuildInfo(isTauriBuild);
+
   return {
+    define: {
+      __BUILD_INFO__: JSON.stringify(buildInfo),
+    },
     plugins: [
       react(),
       tailwindcss(),
       VitePWA({
+        disable: isTauriBuild,
         registerType: 'autoUpdate',
         injectRegister: null,
         includeAssets: [
@@ -64,6 +129,36 @@ export default defineConfig(() => {
           enabled: false,
         },
       }),
+      {
+        name: 'emit-build-identity-and-tauri-sw-killswitch',
+        apply: 'build',
+        transformIndexHtml(html: string): string {
+          const metaTags = [
+            `<meta name="x64-build-version" content="${buildInfo.version}" />`,
+            `<meta name="x64-build-tag" content="${buildInfo.tag}" />`,
+            `<meta name="x64-build-sha" content="${buildInfo.sha}" />`,
+            `<meta name="x64-build-time" content="${buildInfo.builtAt}" />`,
+            `<meta name="x64-build-target" content="${buildInfo.target}" />`,
+          ].join('\n    ');
+          return html.replace('</head>', `    ${metaTags}\n  </head>`);
+        },
+        closeBundle(error?: Error): void {
+          if (error) {
+            return;
+          }
+          const distDir = path.resolve(__dirname, 'dist');
+          if (!fs.existsSync(distDir)) {
+            return;
+          }
+          fs.writeFileSync(
+            path.join(distDir, 'build-info.json'),
+            JSON.stringify(buildInfo, null, 2) + '\n',
+          );
+          if (isTauriBuild) {
+            fs.writeFileSync(path.join(distDir, 'sw.js'), KILLSWITCH_SW);
+          }
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs still resolve in production builds.
       {
         name: 'copy-unbundled-src-assets',
@@ -82,6 +177,8 @@ export default defineConfig(() => {
       },
     ],
     build: {
+      outDir: 'dist',
+      emptyOutDir: true,
       target: 'es2022',
       minify: 'esbuild',
       cssMinify: true,

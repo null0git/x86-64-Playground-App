@@ -29,7 +29,19 @@ export interface RecentFile {
   openedAt: number;
 }
 
-export const CURRENT_APP_VERSION = '1.2.0';
+export const BUILD_INFO: AppBuildInfo =
+  typeof __BUILD_INFO__ !== 'undefined'
+    ? __BUILD_INFO__
+    : {
+        version: '1.2.0',
+        sha: 'local',
+        shortSha: 'local',
+        tag: 'dev',
+        builtAt: '',
+        target: 'web',
+      };
+
+export const CURRENT_APP_VERSION = BUILD_INFO.version;
 const RECENT_FILES_KEY = 'x64_playground_recent_v1';
 const MAX_RECENT_FILES = 8;
 

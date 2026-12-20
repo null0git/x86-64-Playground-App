@@ -58,6 +58,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       commit_sha: ${{ steps.meta.outputs.commit_sha }}
+      build_time: ${{ steps.meta.outputs.build_time }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       matrix: ${{ steps.meta.outputs.matrix }}
     steps:
@@ -144,18 +145,31 @@ jobs:
             end
           ' <<< "${ALL_TARGETS}")"
 
+          FULL_SHA="$(git rev-parse HEAD)"
           SHORT_SHA="$(git rev-parse --short HEAD)"
+          CURRENT_BRANCH="$(git branch --show-current || true)"
+          BUILD_TIME="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
           echo "version=${RAW_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG_NAME}" >> "${GITHUB_OUTPUT}"
-          echo "commit_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          echo "commit_sha=${FULL_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "build_time=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
           echo "is_prerelease=${IS_PRE}" >> "${GITHUB_OUTPUT}"
           echo "matrix=${MATRIX}" >> "${GITHUB_OUTPUT}"
+
+          echo "Release tag:    ${TAG_NAME}"
+          echo "App version:    ${RAW_VERSION}"
+          echo "Git ref:        ${GITHUB_REF}"
+          echo "Git branch:     ${CURRENT_BRANCH:-detached-head}"
+          echo "Full commit:    ${FULL_SHA}"
+          echo "Build time:     ${BUILD_TIME}"
 
           {
             echo "### Release Plan"
             echo "- **Tag:** \`${TAG_NAME}\`"
             echo "- **Version:** \`${RAW_VERSION}\`"
-            echo "- **Commit:** \`${SHORT_SHA}\`"
+            echo "- **Commit:** \`${FULL_SHA}\` (\`${SHORT_SHA}\`)"
+            echo "- **Git Ref:** \`${GITHUB_REF}\`"
+            echo "- **Built At (UTC):** \`${BUILD_TIME}\`"
             echo "- **Prerelease:** \`${IS_PRE}\`"
             echo "- **Targets:** \`${SELECTED}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
@@ -194,10 +208,20 @@ jobs:
 
       - name: Typecheck & verify production bundle
         shell: bash
+        env:
+          VITE_TAURI_BUILD: '1'
+          VITE_BUILD_VERSION: ${{ steps.meta.outputs.version }}
+          VITE_BUILD_TAG: ${{ steps.meta.outputs.tag }}
+          VITE_BUILD_SHA: ${{ steps.meta.outputs.commit_sha }}
+          VITE_BUILD_TIME: ${{ steps.meta.outputs.build_time }}
         run: |
+          set -euo pipefail
           rm -rf dist
           npm run lint || echo "::warning::TypeScript lint reported warnings/errors; continuing release build."
           npm run build
+          test -s dist/index.html
+          test -s dist/build-info.json
+          cat dist/build-info.json
 
   build:
     name: Build ${{ matrix.label }}
@@ -214,6 +238,29 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
+
+      - name: Print checkout identity
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          BUILD_TIME: ${{ needs.prepare.outputs.build_time }}
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA="$(git rev-parse HEAD)"
+          echo "Runner OS:      ${{ runner.os }}"
+          echo "Release tag:    ${RELEASE_TAG}"
+          echo "App version:    ${RELEASE_VERSION}"
+          echo "Build time:     ${BUILD_TIME}"
+          echo "Git branch:     $(git branch --show-current || echo 'detached-head')"
+          echo "Expected SHA:   ${EXPECTED_SHA}"
+          echo "Checked-out SHA:${ACTUAL_SHA}"
+          echo "Commit:         $(git log -1 --oneline)"
+          if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
+            echo "::error::Checked-out commit (${ACTUAL_SHA}) does not match expected tag commit (${EXPECTED_SHA})."
+            exit 1
+          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -313,8 +360,11 @@ jobs:
       - name: Clean stale bundles & verify fresh frontend build
         shell: bash
         env:
+          VITE_TAURI_BUILD: '1'
           VITE_BUILD_SHA: ${{ needs.prepare.outputs.commit_sha }}
           VITE_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          VITE_BUILD_TAG: ${{ needs.prepare.outputs.tag }}
+          VITE_BUILD_TIME: ${{ needs.prepare.outputs.build_time }}
         run: |
           set -euo pipefail
           rm -rf dist release-assets \
@@ -323,17 +373,58 @@ jobs:
 
           npm run build
 
-          if [ ! -f dist/index.html ]; then
-            echo "::error::Fresh frontend build failed: dist/index.html missing."
-            exit 1
-          fi
-          if grep -q 'vite-plugin-pwa:register-sw' dist/index.html; then
-            echo "::error::dist/index.html still injects registerSW.js; Tauri WebView would cache stale bundles."
-            exit 1
-          fi
+          node <<'EOF'
+          const fs = require('fs');
+          const htmlPath = 'dist/index.html';
+          const infoPath = 'dist/build-info.json';
+          const swPath = 'dist/sw.js';
 
-          echo "Fresh dist/assets:"
-          ls -lh dist/assets | head -n 40
+          if (!fs.existsSync(htmlPath) || fs.statSync(htmlPath).size === 0) {
+            throw new Error('dist/index.html is missing or empty.');
+          }
+          const html = fs.readFileSync(htmlPath, 'utf8');
+          if (html.includes('vite-plugin-pwa:register-sw') || html.includes('registerSW.js')) {
+            throw new Error('dist/index.html still injects registerSW.js; Tauri WebView would cache stale bundles.');
+          }
+          const assetMatches = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map(m => m[1]);
+          if (assetMatches.length === 0) {
+            throw new Error('dist/index.html does not reference any /assets/ bundles.');
+          }
+          for (const rel of assetMatches) {
+            const p = 'dist' + rel;
+            if (!fs.existsSync(p) || fs.statSync(p).size === 0) {
+              throw new Error(`Referenced bundle asset missing or empty: ${p}`);
+            }
+          }
+
+          if (!fs.existsSync(infoPath)) {
+            throw new Error('dist/build-info.json is missing.');
+          }
+          const info = JSON.parse(fs.readFileSync(infoPath, 'utf8'));
+          if (info.version !== process.env.VITE_BUILD_VERSION) {
+            throw new Error(`Build version mismatch: expected ${process.env.VITE_BUILD_VERSION}, got ${info.version}`);
+          }
+          if (info.sha !== process.env.VITE_BUILD_SHA) {
+            throw new Error(`Build SHA mismatch: expected ${process.env.VITE_BUILD_SHA}, got ${info.sha}`);
+          }
+          if (info.tag !== process.env.VITE_BUILD_TAG) {
+            throw new Error(`Build tag mismatch: expected ${process.env.VITE_BUILD_TAG}, got ${info.tag}`);
+          }
+          if (info.target !== 'tauri') {
+            throw new Error(`Build target mismatch: expected tauri, got ${info.target}`);
+          }
+
+          if (!fs.existsSync(swPath)) {
+            throw new Error('dist/sw.js kill-switch is missing.');
+          }
+          const sw = fs.readFileSync(swPath, 'utf8');
+          if (!sw.includes('X64_TAURI_SW_KILLSWITCH') || sw.includes('precacheAndRoute')) {
+            throw new Error('dist/sw.js is not the Tauri kill-switch worker.');
+          }
+
+          console.log('Verified fresh Tauri frontend build:', JSON.stringify(info, null, 2));
+          console.log('Referenced assets:', assetMatches.join(', '));
+          EOF
 
           # Always recompile the workspace binary so Tauri re-embeds the fresh ../dist assets.
           cargo clean --manifest-path src-tauri/Cargo.toml --release -p x86-64-playground || true
@@ -349,8 +440,11 @@ jobs:
         shell: bash
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
+          VITE_TAURI_BUILD: '1'
           VITE_BUILD_SHA: ${{ needs.prepare.outputs.commit_sha }}
           VITE_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          VITE_BUILD_TAG: ${{ needs.prepare.outputs.tag }}
+          VITE_BUILD_TIME: ${{ needs.prepare.outputs.build_time }}
           # Load into staging vars so unset GitHub Secrets are NEVER exported as empty strings.
           # Tauri v2 treats an empty APPLE_CERTIFICATE="" as a present PKCS#12 file and fails on macOS.
           SECRET_APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -385,6 +479,20 @@ jobs:
           done
 
           npx --yes @tauri-apps/cli@2 build ${{ matrix.tauri_args }}
+
+          # Re-verify dist/build-info.json after tauri build's beforeBuildCommand ran
+          node <<'EOF'
+          const fs = require('fs');
+          const info = JSON.parse(fs.readFileSync('dist/build-info.json', 'utf8'));
+          if (info.sha !== process.env.VITE_BUILD_SHA || info.version !== process.env.VITE_BUILD_VERSION || info.target !== 'tauri') {
+            throw new Error(`Post-tauri build identity mismatch: ${JSON.stringify(info)}`);
+          }
+          const sw = fs.readFileSync('dist/sw.js', 'utf8');
+          if (!sw.includes('X64_TAURI_SW_KILLSWITCH')) {
+            throw new Error('Post-tauri dist/sw.js is missing Tauri kill-switch!');
+          }
+          console.log('Post-tauri build-info.json verified:', JSON.stringify(info));
+          EOF
 
       - name: Collect installers & compute metadata
         shell: bash
@@ -426,13 +534,18 @@ jobs:
 
           {
             echo "### Built Artifacts — ${TARGET_ID}"
-            echo "| File | Size |"
-            echo "| --- | --- |"
+            echo "- **Version:** \`${RELEASE_VERSION}\` · **Commit:** \`${{ needs.prepare.outputs.commit_sha }}\` · **Built:** \`${{ needs.prepare.outputs.build_time }}\`"
+            echo ""
+            echo "| File | Size | SHA-256 |"
+            echo "| --- | --- | --- |"
             for f in release-assets/*; do
               size="$(du -h "${f}" | cut -f1)"
-              echo "| \`$(basename "${f}")\` | ${size} |"
+              hash="$(sha256sum "${f}" | awk '{print $1}')"
+              echo "| \`$(basename "${f}")\` | ${size} | \`${hash}\` |"
             done
           } >> "${GITHUB_STEP_SUMMARY}"
+          echo "=== Collected installer checksums (${TARGET_ID}) ==="
+          sha256sum release-assets/*
 
       - name: Upload platform installer artifacts
         uses: actions/upload-artifact@v4
@@ -463,6 +576,10 @@ jobs:
         shell: bash
         env:
           BUILD_RESULT: ${{ needs.build.result }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          BUILD_TIME: ${{ needs.prepare.outputs.build_time }}
         run: |
           set -euo pipefail
           if [ ! -d dist-release ] || [ -z "$(ls -A dist-release 2>/dev/null)" ]; then
@@ -472,12 +589,15 @@ jobs:
 
           cd dist-release
           sha256sum * > SHA256SUMS.txt
+          echo "=== Publishing ${RELEASE_TAG} (v${RELEASE_VERSION}) from ${COMMIT_SHA} built at ${BUILD_TIME} ==="
+          cat SHA256SUMS.txt
           {
             if [ "${BUILD_RESULT}" != "success" ]; then
               echo "> **Note:** Some platform builds failed (\`${BUILD_RESULT}\`). Publishing available installers."
               echo ""
             fi
             echo "### Release Checksums (\`SHA256SUMS.txt\`)"
+            echo "- **Tag:** \`${RELEASE_TAG}\` · **Version:** \`${RELEASE_VERSION}\` · **Commit:** \`${COMMIT_SHA}\` · **Built At (UTC):** \`${BUILD_TIME}\`"
             echo '```text'
             cat SHA256SUMS.txt
             echo '```'
@@ -496,7 +616,12 @@ jobs:
           fail_on_unmatched_files: true
           files: dist-release/*
           body: |
-            Offline desktop installers for **${{ env.APP_NAME }}** (Windows, macOS Universal, Linux) — built from commit `${{ needs.prepare.outputs.commit_sha }}`.
+            Offline desktop installers for **${{ env.APP_NAME }}** (Windows, macOS Universal, Linux).
+            - **Version:** `${{ needs.prepare.outputs.version }}`
+            - **Tag:** `${{ needs.prepare.outputs.tag }}`
+            - **Commit:** `${{ needs.prepare.outputs.commit_sha }}`
+            - **Built At (UTC):** `${{ needs.prepare.outputs.build_time }}`
+
             All assets are self-contained — no internet connection required at runtime.
 
             Verify integrity with `sha256sum -c SHA256SUMS.txt` (Linux/macOS) or `Get-FileHash` (Windows PowerShell).

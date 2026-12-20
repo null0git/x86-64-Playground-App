@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { X, Copy, Check, Download, Monitor, Laptop, Terminal, RefreshCw } from 'lucide-react';
-import { CURRENT_APP_VERSION, UpdateCheckState } from '../hooks/useDesktopBridge';
+import { BUILD_INFO, CURRENT_APP_VERSION, UpdateCheckState } from '../hooks/useDesktopBridge';
 
 interface DesktopBuildModalProps {
   open: boolean;
@@ -212,6 +212,13 @@ export const DesktopBuildModal: React.FC<DesktopBuildModalProps> = ({
                   None (100% Offline)
                 </div>
               </div>
+            </div>
+            <div className="border-t border-[var(--border-hairline)] pt-2.5 text-[11px] text-[var(--text-muted)] font-mono flex flex-wrap items-center gap-x-3 gap-y-1">
+              <span title={`Full commit: ${BUILD_INFO.sha}`}>
+                Build: <strong className="text-[var(--text-primary)]">v{BUILD_INFO.version}</strong> ({BUILD_INFO.tag} · {BUILD_INFO.shortSha})
+              </span>
+              <span>Target: {BUILD_INFO.target}</span>
+              {BUILD_INFO.builtAt && <span>Built: {BUILD_INFO.builtAt}</span>}
             </div>
           </div>
         </div>
