@@ -4,10 +4,11 @@ on:
   push:
     tags:
       - 'v*'
+      - '[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version override (e.g. 1.1.0). Defaults to tauri.conf.json.'
+        description: 'Release version override (e.g. 1.2.0). Defaults to tauri.conf.json.'
         required: false
         type: string
       targets:
@@ -107,7 +108,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             RAW_VERSION="${GITHUB_REF_NAME#v}"
             TAG_NAME="${GITHUB_REF_NAME}"
           elif [[ -n "${INPUT_VERSION}" ]]; then

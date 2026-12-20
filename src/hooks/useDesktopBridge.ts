@@ -29,7 +29,7 @@ export interface RecentFile {
   openedAt: number;
 }
 
-export const CURRENT_APP_VERSION = '1.1.0';
+export const CURRENT_APP_VERSION = '1.2.0';
 const RECENT_FILES_KEY = 'x64_playground_recent_v1';
 const MAX_RECENT_FILES = 8;
 

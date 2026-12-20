@@ -183,12 +183,12 @@ npm run tauri:dev
 Two workflows are included under `.github/workflows/`:
 
 1. **[`ci.yml`](.github/workflows/ci.yml)** — Runs on every push and pull request to `main`/`master`. Type-checks TypeScript, builds the offline bundle, and validates `cargo check` and `cargo clippy` in `src-tauri/`.
-2. **[`release-desktop.yml`](.github/workflows/release-desktop.yml)** — Builds Windows, macOS Universal, and Linux installers in parallel across native runners, verifies semver tags, syncs `tauri.conf.json` & `Cargo.toml` versions, generates `SHA256SUMS.txt`, and publishes a single atomic GitHub Release.
+2. **[`release-desktop.yml`](.github/workflows/release-desktop.yml)** — Builds Windows, macOS Universal, and Linux installers in parallel across native runners, verifies semver tags (with or without a `v` prefix), syncs `package.json`, `tauri.conf.json`, & `Cargo.toml` versions, generates `SHA256SUMS.txt`, and publishes a single atomic GitHub Release.
 
 To cut a release for all operating systems:
 ```bash
-git tag v1.1.0
-git push origin v1.1.0
+git tag 1.2.0
+git push origin 1.2.0
 ```
 Or open **Actions → Release Desktop Installers → Run workflow** to build specific platforms manually without pushing a tag.
 
