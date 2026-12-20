@@ -1,8 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AssemblerDialect } from '../engine/types';
 
+interface TauriInternals {
+  invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
 interface TauriWindow extends Window {
-  __TAURI_INTERNALS__?: unknown;
+  __TAURI_INTERNALS__?: TauriInternals;
+}
+
+export interface NativeFilePayload {
+  name: string;
+  path: string;
+  content: string;
 }
 
 export interface UpdateCheckState {
@@ -22,6 +32,12 @@ export interface RecentFile {
 export const CURRENT_APP_VERSION = '1.0.0';
 const RECENT_FILES_KEY = 'x64_playground_recent_v1';
 const MAX_RECENT_FILES = 8;
+
+function getTauriInvoke(): TauriInternals['invoke'] | null {
+  if (typeof window === 'undefined') return null;
+  const internals = (window as TauriWindow).__TAURI_INTERNALS__;
+  return internals && typeof internals.invoke === 'function' ? internals.invoke.bind(internals) : null;
+}
 
 function loadRecentFiles(): RecentFile[] {
   try {
@@ -43,10 +59,54 @@ export function useDesktopBridge() {
   const [isTauri, setIsTauri] = useState(false);
   const [updateState, setUpdateState] = useState<UpdateCheckState>({ status: 'idle' });
   const [recentFiles, setRecentFiles] = useState<RecentFile[]>(loadRecentFiles);
+  const [launchFiles, setLaunchFiles] = useState<NativeFilePayload[]>([]);
 
   useEffect(() => {
-    setIsTauri(typeof window !== 'undefined' && Boolean((window as TauriWindow).__TAURI_INTERNALS__));
+    const invoke = getTauriInvoke();
+    setIsTauri(Boolean(invoke));
+    if (!invoke) return;
+    invoke<string[][]>('get_launch_files')
+      .then((items) => {
+        if (!Array.isArray(items) || items.length === 0) return;
+        const parsed: NativeFilePayload[] = items
+          .filter((row) => Array.isArray(row) && row.length >= 3)
+          .map(([name, path, content]) => ({ name, path, content }));
+        if (parsed.length > 0) setLaunchFiles(parsed);
+      })
+      .catch(() => {
+        // ignore if command unavailable in dev preview
+      });
   }, []);
+
+  const clearLaunchFiles = useCallback(() => setLaunchFiles([]), []);
+
+  const openNativeFile = useCallback(async (): Promise<NativeFilePayload | null> => {
+    const invoke = getTauriInvoke();
+    if (!invoke) return null;
+    try {
+      const triplet = await invoke<string[] | null>('open_native_file_dialog');
+      if (!triplet || triplet.length < 3) return null;
+      return { name: triplet[0], path: triplet[1], content: triplet[2] };
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const saveNativeFile = useCallback(
+    async (defaultName: string, content: string): Promise<string | null> => {
+      const invoke = getTauriInvoke();
+      if (!invoke) return null;
+      try {
+        return await invoke<string | null>('save_native_file_dialog', {
+          defaultName,
+          content,
+        });
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
 
   const recordRecentFile = useCallback((name: string, dialect: AssemblerDialect, code: string) => {
     setRecentFiles((prev) => {
@@ -124,6 +184,10 @@ export function useDesktopBridge() {
 
   return {
     isTauri,
+    launchFiles,
+    clearLaunchFiles,
+    openNativeFile,
+    saveNativeFile,
     updateState,
     checkForUpdates,
     dismissUpdateState: () => setUpdateState({ status: 'idle' }),

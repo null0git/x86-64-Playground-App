@@ -44,52 +44,44 @@ Packaged with **Tauri v2**, it reuses your operating system's native WebView ins
 
 ## Features
 
-### Multi-Dialect Assembler & Macro Preprocessor
-- Supports **NASM**, **GAS (Intel)**, **GAS (AT&T)**, and **FASM** syntax.
-- Full NASM-style preprocessor engine:
-  - `%macro` / `%endmacro` with positional args (`%1`–`%N`), `%0`, nesting, and `{braced}` arguments.
-  - Unique macro-local labels (`%%label` → `..@m<id>_label`) to prevent label collisions across expansions.
-  - `%rep` / `%endrep` loop expansion with safe recursive-descent arithmetic expressions and `%exitrep`.
-  - `%define`, `%assign`, `%undef`, `%ifdef`, `%ifndef`, `%else`, and `%endif`.
-- Dedicated **Macros** tab showing expanded preprocessor output alongside macro and `%rep` expansion counts.
-- **9 built-in offline example programs** covering syscalls, loops, recursion, string reversal, macros, and dialects.
+### Multi-Dialect Assembler, Real x86 Encoder & 16/32/64-bit Modes
+- Supports **NASM**, **GAS (Intel)**, **GAS (AT&T)**, and **FASM** syntax across **64-bit x86-64**, **32-bit `i386`** (`int 0x80`), and **16-bit Real Mode** (`org 0x7c00`, `cli`/`sti`/`lodsb`, BIOS `int 0x10`/`int 0x16`).
+- Strict assembler validation with live red squiggles/errors, typo suggestions (`mvo` → `mov`), operand legality checks, and dirty-source rebuild guards.
+- Real **Prefix/VEX · REX · Opcode · ModR/M · SIB · Disp · Imm** machine-code encoder with interactive bitfield inspection in the **Encode** tab and an Agner-Fog-inspired cycle estimator.
+- Full NASM-style preprocessor engine with `%include` across tabs, `%macro`/`%endmacro`, `%%local` labels, `%rep`/`%endrep`, `%define`, `%assign`, `%undef`, and conditional assembly.
+- **13 built-in offline example programs** including a 16-bit bootloader (`0x7c00`), a GUI RGBA framebuffer demo (`0x500000`), VFS + AVX2, macros, recursion, and multi-dialect examples.
 
-### Interactive Debugger & Time-Travel Execution
-- **Run (`F5`)**, **Step Into (`F11`)**, **Step Over (`F10`)**, **Step Back / Undo (`Shift+F11`)**, **Reset (`Shift+F5`)**, and clickable line breakpoints.
-- Live **Registers** panel with 2-column compact GDB layout, changed-register highlighting, **Hex/Dec** toggle, double-click inline register patching, and clickable pointer jump-to-memory.
-- Inline **RFLAGS** bit strip (`CF`, `PF`, `AF`, `ZF`, `SF`, `OF`, `DF`).
-- Interactive **Terminal** supporting `stdout` and live `stdin` (`sys_read`), plus a built-in **GDB** command console (`info reg`, `x/16bx`, `x/4gx`, `set $rax = ...`, `b`, `del`, `si`, `ni`, `sb`, `c`, `r`, `reset`).
+### Smart Editor, Autocomplete & Time-Travel Debugging
+- **Autocomplete (`Ctrl+Space`)** for mnemonics, registers, directives, labels, `%macro` names, and symbols, plus inline **`syscall` / `int 0x80` / `int 0x10` / `int 0x16` signature hints** and live register previews.
+- **Inline Ghost Execution Annotations** beside the active line (`; rax → 0x2a  ZF=1`).
+- Go-to-Definition (`Ctrl+Click`), symbol rename (`F2`), execution minimap, coverage gutter, **Run to Cursor (`Ctrl+F10`)**, conditional breakpoints, and read/write **data watchpoints**.
+- **Run (`F5`)**, **Step Into (`F11`)**, **Step Over (`F10`)**, **Step Back / Undo (`Shift+F11`)**, timeline scrubber, **Reset (`Shift+F5`)**, and built-in **GDB** console.
 
-### Live Memory Heatmap & Data Inspector
-- **Real-time byte-level heatmap** overlaid directly on the hex dump:
-  - **Blue** — Read access
-  - **Amber** — Write access
-  - **Crimson** — Combined Read + Write access
-  - Intensity scales with access frequency with a recency boost and hover tooltip (`address · hex · decimal · ASCII · R/W counts · last step`).
-- Docked **Data Conversion Inspector** (x64dbg / HxD style) decoding the selected byte as `u8`, `i8`, `u16`, `i32`, `u32`, `f32`, `u64`, and `chr`.
-- Jump to `.text`, `.data`, `.bss`, `RSP`, symbols, or raw hex addresses, and dump 256-byte slices to `.bin`.
+### Virtual GUI Display & VGA Text Console
+- **Display** tab renders a live **160×100 RGBA pixel framebuffer (`0x500000`)** with PNG export and an **80×25 VGA text console (`0xB8000`)** — working identically on **Windows, macOS, Linux, and the web**.
+- Framebuffer writes bypass heatmap/delta tracking so tight graphics loops execute rapidly with minimal RAM.
 
-### Call Stack & Hot Instruction Profiler
-- **Trace** tab tracks live `call`/`ret` frames (symbol name, return address, caller source line) with exact undo support when stepping backward.
-- Real-time **Hot Instructions** histogram showing opcode frequency and percentage of executed instructions.
+### Memory Protections, Benchmarks, Trace Diff & Calculator
+- **Memory Protections & Fault Simulator** (Shield button): toggles for **NX**, **Read-Only `.text`**, **Stack Smashing Guard (shadow return check)**, **ASLR**, and **Unaligned Access Warnings**, reporting crisp `SIGSEGV` / `SIGABRT` / `SIGFPE` faults.
+- **Encode**, **CFG**, **Memory** (live heatmap, snapshot diff, byte patching & undo, shellcode export as hex/C/Python), **Stack** (System V vs. Win64 ABI), **Bits** (clickable 8/16/32/64-bit & IEEE-754 calculator + ALU flag preview), **Bench** (Run A vs. Run B cycle/instruction/byte comparison + pinned **Trace Diff** & `.json`/`.csv` export), **Trace**, **VFS** (`open`/`read`/`write`/`lseek`/`close`/`brk`/`mmap`), **Tests** (inline regression runner), **Macros**, and **ELF64** tabs.
 
-### ELF64 Inspector & Exporter
-- Drag and drop any static Linux **ELF64** binary to inspect headers, entry point, program headers, and sections offline.
-- Export your assembled program directly as a static Linux **ELF64** executable.
+### Project Bundles, HTML Reports & Native Desktop Integration
+- Save or restore an entire workspace (tabs, `%include` files, VFS files, watches, watchpoints, protections) as a single **`.x64proj` bundle**.
+- Export self-contained **interactive HTML debug reports** or plain-text session dumps.
+- Packaged with **Tauri v2** using **native OS Open/Save dialogs** (WinForms on Windows, `osascript` on macOS, `zenity`/`kdialog` on Linux) and **CLI / double-click file launch** for `.asm`, `.s`, `.nasm`, `.inc`, and `.x64proj` files.
 
 ### Complete Offline Syscall & ABI Reference
-- **374 Linux x86-64 syscalls** with decimal/hex numbers, argument registers, categories, search, and one-click copyable assembly stubs.
-- **215 Windows NT x64 (`ntdll.dll`) syscalls** (`Nt*`/`Zw*`) with reference SSNs, parameters, and groups.
+- **374 Linux x86-64 syscalls** and **215 Windows NT x64 (`ntdll.dll`) syscalls** with search, registers, and copyable stubs.
 - Side-by-side **System V AMD64 vs. Windows x64 ABI** calling convention guide and **RFLAGS** reference.
 
 ### Desktop Workstation UX
-- Keyboard-driven **Command Palette** (`Ctrl+K` / `Ctrl+Shift+P`) for instant access to every debugger action, inspector view, and toggle.
-- Crisp graphite **Dark Mode** and clean **Light Mode** themes, resizable split panes, and automatic offline workspace persistence in `localStorage`.
-- Installable as a **Progressive Web App (PWA)** or native **Windows / macOS / Linux** desktop app.
+- Keyboard-driven **Command Palette** (`Ctrl+K` / `Ctrl+Shift+P`), **Dark / Light** themes, resizable split panes, chunked Vite build for faster cold start, and offline PWA + `localStorage` persistence.
 
 ---
 
 ## Screenshots
+
+> The real captured screenshots below show the core IDE layout and reference panels. To refresh them locally with the newest tabs (`Encode`, `Display`, `Bits`, `Bench`), run the app with `npm run dev` and capture screenshots in your browser or Playwright.
 
 | Live Memory Heatmap & Data Inspector | Macro Preprocessor Output (`%macro` / `%rep`) |
 | :---: | :---: |
@@ -180,13 +172,18 @@ Or open **Actions → Release Desktop Installers → Run workflow** to build spe
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl+K` / `Ctrl+Shift+P` | Open Command Palette |
+| `Ctrl+Space` | Trigger autocomplete popup |
 | `Ctrl+B` | Assemble program |
 | `F5` | Run / Continue |
 | `Shift+F5` | Stop / Reset CPU |
 | `F11` | Step Into instruction |
 | `F10` | Step Over call |
+| `Ctrl+F10` | Run to Cursor |
 | `Shift+F11` | Step Back (Undo instruction) |
-| `Ctrl+O` | Open `.asm`, `.s`, `.fasm`, or static `ELF64` file |
+| `Ctrl+Shift+T` | Run inline test assertions |
+| `F2` | Rename symbol across file |
+| `Ctrl+Click` | Go to label / macro definition |
+| `Ctrl+O` | Open `.asm`, `.s`, `.fasm`, `.inc`, `.x64proj`, or `ELF64` file |
 | `Ctrl+S` | Save current assembly source |
 
 ---
@@ -202,8 +199,8 @@ Switch the bottom panel to the **GDB** tab to drive the debugger via text comman
 | `x/16bx <addr\|$reg\|sym>` | Examine bytes in hex + ASCII |
 | `x/4gx <addr\|$reg\|sym>` | Examine 64-bit qwords |
 | `set $rax = 0x42` | Patch a register live |
-| `b <line>` / `del <line>` | Add or remove a breakpoint |
-| `si` / `ni` / `sb` | Step in, step over, or step back |
+| `b <line> [if <cond>]` / `del <line>` | Add (optionally conditional) or remove a breakpoint |
+| `si` / `ni` / `sb` / `sf` | Step in, over, back, or forward |
 | `c` / `r` / `reset` | Continue, run, or reset CPU |
 | `clear` | Clear console history |
 
@@ -219,18 +216,21 @@ Switch the bottom panel to the **GDB** tab to drive the debugger via text comman
 ├── public/                      # Offline app icons & SVG mark
 ├── scripts/                     # Local Windows/macOS/Linux build scripts
 ├── src/
-│   ├── components/              # Editor, Registers, Memory/Heatmap, Console, Palette, Modals
+│   ├── components/              # Editor, Registers, Memory/Heatmap, Encode, Display, Bits, Bench, CFG, VFS, Tests, Console, Modals
 │   ├── engine/
-│   │   ├── preprocessor.ts      # NASM %macro, %rep, %define, %ifdef, %%local labels
-│   │   ├── assembler.ts         # Multi-dialect x86-64 assembler
-│   │   ├── emulator.ts          # Low-RAM VM, time-travel undo, heatmap, call stack profiler
+│   │   ├── preprocessor.ts      # NASM %macro, %rep, %include, %define, %ifdef, %%local labels
+│   │   ├── encoder.ts           # Real x86-64/32/16 REX/ModR/M/SIB/VEX encoder & cycle estimator
+│   │   ├── assembler.ts         # Multi-dialect x86-64/32/16 assembler with strict validation
+│   │   ├── autocomplete.ts      # Symbol/mnemonic/register completion & syscall/BIOS hints
+│   │   ├── bundle.ts            # .x64proj bundle serializer, CSV trace, & HTML report builder
+│   │   ├── emulator.ts          # Low-RAM VM, protections, VFS, framebuffer/VGA, trace recorder
 │   │   ├── elf.ts               # ELF64 parser & static executable builder
 │   │   ├── syscallsLinux.ts     # 374 Linux x86-64 syscalls
 │   │   ├── syscallsWindows.ts   # 215 Windows NT x64 syscalls
-│   │   └── examples.ts          # 9 built-in offline example programs
-│   ├── hooks/                   # PWA install & offline status hooks
+│   │   └── examples.ts          # 13 built-in offline example programs
+│   ├── hooks/                   # Tauri native dialogs/CLI bridge & PWA offline hooks
 │   └── App.tsx                  # Main IDE workspace shell
-├── src-tauri/                   # Tauri v2 native desktop wrapper & offline CSP config
+├── src-tauri/                   # Tauri v2 native wrapper, OS dialogs, CLI launch & offline CSP
 └── DESKTOP_BUILD.md             # Local packaging & signing guide
 ```
 

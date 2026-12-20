@@ -32,8 +32,8 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
   const [stdinDraft, setStdinDraft] = useState(stdinQueue);
   const [gdbDraft, setGdbDraft] = useState('');
 
-  const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
-  const warnCount = diagnostics.filter((d) => d.severity === 'warning').length;
+  const errorCount = diagnostics.filter((d) => d.severity === 'error').length + (snapshot.lastFault ? 1 : 0);
+  const warnCount = diagnostics.filter((d) => d.severity === 'warning').length + snapshot.warnings.length;
 
   const submitStdin = (e: React.FormEvent) => {
     e.preventDefault();
@@ -80,6 +80,14 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
         </div>
 
         <div className="flex items-center gap-2.5 pr-1 text-[11px] text-[var(--text-muted)]">
+          {snapshot.lastFault && (
+            <span
+              className="border border-red-500/50 bg-red-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-red-400 whitespace-nowrap"
+              title={snapshot.lastFault}
+            >
+              {snapshot.lastFault.split(':')[0]}
+            </span>
+          )}
           {snapshot.status === 'exited' && snapshot.exitCode !== null && (
             <span className="font-mono text-[var(--state-ok)] tabular-nums whitespace-nowrap">
               exit({snapshot.exitCode})
@@ -116,8 +124,20 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
         <div className="flex flex-1 flex-col overflow-hidden bg-[var(--bg-terminal)]">
           <pre className="flex-1 overflow-auto p-2.5 font-mono text-[12px] leading-relaxed text-[var(--text-primary)] whitespace-pre-wrap">
             {snapshot.stdout || <span className="text-[var(--text-muted)]">$ stdout</span>}
-            {snapshot.lastError && (
+            {snapshot.lastFault && (
+              <span className="mt-2 block border border-red-500/40 bg-red-500/10 px-2 py-1 text-[11.5px] font-semibold text-red-400">
+                FAULT · {snapshot.lastFault}
+              </span>
+            )}
+            {snapshot.lastError && snapshot.lastError !== snapshot.lastFault && (
               <span className="mt-2 block text-[var(--state-err)]">{snapshot.lastError}</span>
+            )}
+            {snapshot.warnings.length > 0 && (
+              <span className="mt-2 block text-[11px] text-[var(--state-warn)]">
+                {snapshot.warnings.slice(-4).map((w, idx) => (
+                  <span key={idx} className="block">⚠ {w}</span>
+                ))}
+              </span>
             )}
           </pre>
 
@@ -166,10 +186,16 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
         </div>
       ) : (
         <div className="flex-1 overflow-auto p-2 font-mono text-xs">
-          {diagnostics.length === 0 ? (
+          {diagnostics.length === 0 && !snapshot.lastFault && snapshot.warnings.length === 0 ? (
             <div className="p-2 text-[var(--text-muted)]">No errors or warnings.</div>
           ) : (
             <div className="space-y-1">
+              {snapshot.lastFault && (
+                <div className="flex w-full items-start gap-2 border border-red-500/40 bg-red-500/15 px-2 py-1.5 text-left text-red-400">
+                  <span className="shrink-0 font-semibold uppercase text-[10px] mt-[1px]">fault</span>
+                  <span className="flex-1">{snapshot.lastFault}</span>
+                </div>
+              )}
               {diagnostics.map((d, i) => (
                 <button
                   key={i}
@@ -188,6 +214,15 @@ export const ConsolePanel: React.FC<ConsolePanelProps> = ({
                   <span className="shrink-0 font-semibold tabular-nums">Line {d.line}:</span>
                   <span className="flex-1">{d.message}</span>
                 </button>
+              ))}
+              {snapshot.warnings.map((w, i) => (
+                <div
+                  key={`rw-${i}`}
+                  className="flex w-full items-start gap-2 bg-amber-500/10 px-2 py-1.5 text-left text-[var(--state-warn)]"
+                >
+                  <span className="shrink-0 font-semibold uppercase text-[10px] mt-[1px]">runtime</span>
+                  <span className="flex-1">{w}</span>
+                </div>
               ))}
             </div>
           )}

@@ -1,4 +1,5 @@
 export type AssemblerDialect = 'nasm' | 'gas-intel' | 'gas-att' | 'fasm';
+export type CpuMode = 'x86-64' | 'x86-32' | 'real-16';
 
 export type RegisterName =
   | 'rax'
@@ -68,6 +69,17 @@ export interface Operand {
 
 export type RepPrefix = 'rep' | 'repe' | 'repz' | 'repne' | 'repnz';
 
+export interface EncodingBreakdown {
+  prefix: number[];
+  rex: number | null;
+  opcode: number[];
+  modrm: number | null;
+  sib: number | null;
+  disp: number[];
+  imm: number[];
+  notes: string[];
+}
+
 export interface AssembledInstruction {
   address: bigint;
   bytes: Uint8Array;
@@ -77,6 +89,8 @@ export interface AssembledInstruction {
   operands: Operand[];
   sourceLine: number; // 1-based line number in editor
   label?: string;
+  encoding?: EncodingBreakdown;
+  estCycles?: number;
 }
 
 export interface Diagnostic {
@@ -87,6 +101,7 @@ export interface Diagnostic {
 
 export interface CompiledProgram {
   dialect: AssemblerDialect;
+  cpuMode?: CpuMode;
   entryPoint: bigint;
   textBase: bigint;
   dataBase: bigint;
@@ -166,6 +181,53 @@ export interface TestResult {
   details: string[];
 }
 
+export interface MemoryProtections {
+  nx: boolean;
+  roText: boolean;
+  stackCanary: boolean;
+  aslr: boolean;
+  unalignedWarn: boolean;
+}
+
+export interface TraceEntry {
+  step: number;
+  address: string;
+  line: number;
+  mnemonic: string;
+  operandsRaw: string;
+  changedRegs: Record<string, string>;
+  flags: string;
+  memReads: number;
+  memWrites: number;
+}
+
+export interface BenchmarkResult {
+  id: string;
+  name: string;
+  instructions: number;
+  memReadBytes: number;
+  memWriteBytes: number;
+  branches: number;
+  branchesTaken: number;
+  codeBytes: number;
+  estCycles: number;
+  exitCode: number | null;
+  stdout: string;
+  capturedAt: number;
+}
+
+export interface ProjectBundle {
+  format: 'x64proj';
+  version: number;
+  exportedAt: string;
+  tabs: WorkspaceTab[];
+  activeTabId: string;
+  vfsFiles: VfsFile[];
+  watchItems: WatchItem[];
+  watchpoints: MemoryWatchpoint[];
+  protections: MemoryProtections;
+}
+
 export type RunStatus =
   | 'idle'
   | 'ready'
@@ -208,6 +270,16 @@ export interface CPUSnapshot {
   coveredLines: number[];
   branchStats: BranchStat[];
   patchCount: number;
+  cpuMode: CpuMode;
+  lastFault: string | null;
+  lastGhostAnnotation: { line: number; text: string } | null;
+  warnings: string[];
+  aslrOffset: bigint;
+  memReadBytes: number;
+  memWriteBytes: number;
+  estCycles: number;
+  traceCount: number;
+  fbVersion: number;
 }
 
 export interface ElfSectionInfo {
@@ -252,6 +324,7 @@ export interface WorkspaceTab {
   id: string;
   name: string;
   dialect: AssemblerDialect;
+  cpuMode?: CpuMode;
   code: string;
   args: string;
   dirty?: boolean;

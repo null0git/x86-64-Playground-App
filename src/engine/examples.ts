@@ -507,4 +507,72 @@ _start:
     syscall
 `,
   },
+  {
+    id: 'bootloader-16',
+    title: '16-bit Real Mode Bootloader',
+    category: 'OS Dev',
+    dialect: 'nasm',
+    args: '',
+    description: 'Uses [bits 16], org 0x7c00, lodsb, and BIOS int 0x10 (ah=0x0E) to print to Terminal and VGA 0xB8000.',
+    code: `[bits 16]
+org 0x7c00
+
+section .data
+    boot_msg db "Hello from 16-bit Real Mode (0x7c00)!", 10, 0
+
+section .text
+global _start
+_start:
+    cli
+    lea     si, [boot_msg]
+    mov     ah, 0x0e
+.print_loop:
+    lodsb
+    cmp     al, 0
+    je      .done
+    int     0x10
+    jmp     .print_loop
+.done:
+    mov     rax, 60
+    xor     rdi, rdi
+    syscall
+`,
+  },
+  {
+    id: 'gui-framebuffer',
+    title: 'GUI Framebuffer Graphics (0x500000)',
+    category: 'Graphics',
+    dialect: 'nasm',
+    args: '',
+    description: 'Draws a crisp RGB gradient directly to the cross-platform 160x100 RGBA GUI framebuffer (open Display tab).',
+    code: `section .text
+global _start
+
+_start:
+    mov     rdi, 0x500000       ; RGBA framebuffer (160x100)
+    xor     rcx, rcx            ; y = 0..99
+.row:
+    xor     rdx, rdx            ; x = 0..159
+.col:
+    mov     rax, rdx            ; R = x
+    mov     rbx, rcx            ; G = y * 2
+    shl     rbx, 1
+    shl     rbx, 8
+    or      rax, rbx
+    mov     rbx, 0xffb80000     ; A=255, B=184 (little-endian RGBA)
+    or      rax, rbx
+    mov     dword [rdi], eax
+    add     rdi, 4
+    inc     rdx
+    cmp     rdx, 160
+    jl      .col
+    inc     rcx
+    cmp     rcx, 100
+    jl      .row
+
+    mov     rax, 60
+    xor     rdi, rdi
+    syscall
+`,
+  },
 ];

@@ -1,16 +1,20 @@
 import React, { useMemo, useRef } from 'react';
-import { AssemblerDialect, Diagnostic } from '../engine/types';
+import { AssemblerDialect, CpuMode, Diagnostic, GP_REGISTERS, RegisterName } from '../engine/types';
+import { CompletionItem, getCompletions, getSyscallHint } from '../engine/autocomplete';
 
 interface AsmEditorProps {
   code: string;
   onChange: (value: string) => void;
   dialect: AssemblerDialect;
+  cpuMode?: CpuMode;
   breakpoints: Set<number>;
   breakpointConditions?: Record<number, string>;
   onToggleBreakpoint: (line: number) => void;
   currentLine: number | null;
   coveredLines?: number[];
   diagnostics: Diagnostic[];
+  ghostAnnotation?: { line: number; text: string } | null;
+  regs?: Record<RegisterName, bigint>;
   onCursorMove?: (line: number, col: number) => void;
   onRunToLine?: (line: number) => void;
   focusLineRequest?: { line: number; seq: number } | null;
@@ -248,16 +252,26 @@ export const AsmEditor: React.FC<AsmEditorProps> = ({
   onRunToLine,
   focusLineRequest,
   onRenameSymbol,
+  cpuMode = 'x86-64',
+  ghostAnnotation,
+  regs,
 }) => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const preRef = useRef<HTMLPreElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const [activeWord, setActiveWord] = React.useState<string | null>(null);
+  const [hoverReg, setHoverReg] = React.useState<{ name: RegisterName; value: string } | null>(null);
+  const [cursorLine, setCursorLine] = React.useState<number>(1);
   const [renameTarget, setRenameTarget] = React.useState<string | null>(null);
   const [renameDraft, setRenameDraft] = React.useState('');
+  const [acOpen, setAcOpen] = React.useState(false);
+  const [acItems, setAcItems] = React.useState<CompletionItem[]>([]);
+  const [acIdx, setAcIdx] = React.useState(0);
+  const [acRange, setAcRange] = React.useState<{ start: number; end: number }>({ start: 0, end: 0 });
 
   const lines = useMemo(() => code.split('\n'), [code]);
   const coveredSet = useMemo(() => new Set(coveredLines ?? []), [coveredLines]);
+  const syscallHint = useMemo(() => getSyscallHint(code, cursorLine, cpuMode), [code, cursorLine, cpuMode]);
 
   // Index label, %macro, %define, and equ definitions for instant Ctrl+Click Go-to-Definition
   const symbolDefLines = useMemo(() => {
@@ -333,14 +347,31 @@ export const AsmEditor: React.FC<AsmEditorProps> = ({
     const pos = target.selectionStart;
     const w = wordAtCursor(target.value, pos);
     setActiveWord(w);
-    if (!onCursorMove) return;
+    // Quick register value preview
+    if (regs) {
+      let l = pos;
+      let r = pos;
+      while (l > 0 && /[a-zA-Z0-9]/.test(target.value[l - 1])) l--;
+      while (r < target.value.length && /[a-zA-Z0-9]/.test(target.value[r])) r++;
+      const tok = target.value.slice(l, r).toLowerCase();
+      if (GP_REGISTERS.includes(tok as RegisterName)) {
+        const v = regs[tok as RegisterName];
+        setHoverReg({ name: tok as RegisterName, value: `0x${v.toString(16)} (${BigInt.asIntN(64, v).toString()})` });
+      } else {
+        setHoverReg(null);
+      }
+    }
     const before = target.value.slice(0, pos);
     const split = before.split('\n');
-    onCursorMove(split.length, split[split.length - 1].length + 1);
+    setCursorLine(split.length);
+    if (onCursorMove) {
+      onCursorMove(split.length, split[split.length - 1].length + 1);
+    }
   };
 
   const handleClick = (e: React.MouseEvent<HTMLTextAreaElement>) => {
     const ta = e.currentTarget;
+    setAcOpen(false);
     reportCursor(ta);
     if (e.ctrlKey || e.metaKey) {
       const w = wordAtCursor(ta.value, ta.selectionStart);
@@ -351,7 +382,58 @@ export const AsmEditor: React.FC<AsmEditorProps> = ({
     }
   };
 
+  const applyCompletion = (item: CompletionItem) => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    const next = code.slice(0, acRange.start) + item.label + code.slice(acRange.end);
+    onChange(next);
+    setAcOpen(false);
+    const caret = acRange.start + item.label.length;
+    requestAnimationFrame(() => {
+      ta.focus();
+      ta.selectionStart = ta.selectionEnd = caret;
+    });
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (acOpen) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setAcIdx((i) => (i + 1) % Math.max(1, acItems.length));
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setAcIdx((i) => (i - 1 + acItems.length) % Math.max(1, acItems.length));
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        if (acItems[acIdx]) applyCompletion(acItems[acIdx]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setAcOpen(false);
+        return;
+      }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.code === 'Space') {
+      e.preventDefault();
+      const ta = e.currentTarget;
+      const pos = ta.selectionStart;
+      let start = pos;
+      while (start > 0 && /[._%a-zA-Z0-9]/.test(code[start - 1])) start--;
+      const prefix = code.slice(start, pos);
+      const list = getCompletions(code, prefix, 14);
+      if (list.length > 0) {
+        setAcItems(list);
+        setAcIdx(0);
+        setAcRange({ start, end: pos });
+        setAcOpen(true);
+      }
+      return;
+    }
     if (e.key === 'F2') {
       const w = wordAtCursor(code, e.currentTarget.selectionStart);
       if (w && symbolDefLines.has(w) && onRenameSymbol) {
@@ -521,6 +603,11 @@ export const AsmEditor: React.FC<AsmEditorProps> = ({
                 }`}
               >
                 {highlightLine(line, dialect, activeWord)}
+                {ghostAnnotation && ghostAnnotation.line === lineNo && (
+                  <span className="ml-4 font-mono italic text-[11px] text-emerald-400/75 select-none">
+                    ; {ghostAnnotation.text}
+                  </span>
+                )}
               </div>
             );
           })}
@@ -579,6 +666,46 @@ export const AsmEditor: React.FC<AsmEditorProps> = ({
           );
         })}
       </div>
+
+      {/* Ctrl+Space Autocomplete Popup */}
+      {acOpen && acItems.length > 0 && (
+        <div className="absolute left-16 top-10 z-30 w-64 max-h-56 overflow-auto border border-[var(--accent)] bg-[var(--bg-elevated)] shadow-2xl font-mono text-[11px]">
+          {acItems.map((it, idx) => (
+            <button
+              key={it.label + idx}
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                applyCompletion(it);
+              }}
+              className={`flex w-full items-center justify-between gap-2 px-2 py-1 text-left ${
+                idx === acIdx
+                  ? 'bg-[var(--accent)] text-white'
+                  : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              <span className="font-semibold truncate">{it.label}</span>
+              <span className="shrink-0 text-[9.5px] opacity-75">{it.detail ?? it.kind}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Syscall / Register inline hint pill (hidden when bottom error banner is showing) */}
+      {!diagnostics.some((d) => d.severity === 'error') && (syscallHint || hoverReg) && (
+        <div className="pointer-events-none absolute bottom-1 right-8 z-20 flex items-center gap-2">
+          {hoverReg && (
+            <span className="border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/95 px-2 py-0.5 font-mono text-[10.5px] text-sky-300 shadow">
+              {hoverReg.name} = {hoverReg.value}
+            </span>
+          )}
+          {syscallHint && (
+            <span className="border border-[var(--accent)]/50 bg-[var(--bg-elevated)]/95 px-2 py-0.5 font-mono text-[10.5px] text-emerald-300 shadow">
+              {syscallHint}
+            </span>
+          )}
+        </div>
+      )}
 
       {/* Compact inline diagnostic bar showing exact error & fix hint */}
       {(() => {

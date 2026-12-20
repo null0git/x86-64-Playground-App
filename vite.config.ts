@@ -89,6 +89,7 @@ export default defineConfig(() => {
           manualChunks(id) {
             if (id.includes('node_modules/react')) return 'vendor-react';
             if (id.includes('lucide-react')) return 'vendor-icons';
+            if (id.includes('/src/engine/opcodes') || id.includes('/src/engine/syscalls')) return 'engine-ref';
             return undefined;
           },
         },

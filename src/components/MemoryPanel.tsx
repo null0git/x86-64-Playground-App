@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  BenchmarkResult,
   CPUSnapshot,
   CompiledProgram,
   ElfInfo,
@@ -18,6 +19,7 @@ import {
   RegisterName,
   TestCase,
   TestResult,
+  TraceEntry,
   VfsFile,
 } from '../engine/types';
 import { formatHex64 } from '../engine/emulator';
@@ -25,12 +27,20 @@ import { getOpcodeDoc } from '../engine/opcodes';
 import { bytesToCArray, bytesToHexString, bytesToPythonBytes } from '../engine/shellcode';
 import { CfgPanel } from './CfgPanel';
 import { TestsPanel, VfsPanel } from './VfsTestsPanels';
+import { EncodingPanel } from './EncodingPanel';
+import { DisplayPanel } from './DisplayPanel';
+import { BitfieldPanel } from './BitfieldPanel';
+import { BenchmarkDiffPanel } from './BenchmarkDiffPanel';
 
 export type InspectorTab =
   | 'disasm'
+  | 'encode'
   | 'cfg'
   | 'memory'
   | 'stack'
+  | 'display'
+  | 'bits'
+  | 'bench'
   | 'trace'
   | 'vfs'
   | 'tests'
@@ -71,6 +81,16 @@ interface MemoryPanelProps {
   elfInfo: ElfInfo | null;
   onLoadElfFile: (file: File) => void;
   onExportElf: () => void;
+  getFramebuffer: () => Uint8Array;
+  getVgaText: () => Uint8Array;
+  onClearDisplay: () => void;
+  benchmarks: BenchmarkResult[];
+  onCaptureBenchmark: (slotLabel: string) => void;
+  onClearBenchmarks: () => void;
+  liveTrace: TraceEntry[];
+  baselineTrace: TraceEntry[];
+  onPinBaselineTrace: () => void;
+  onClearBaselineTrace: () => void;
 }
 
 function getHeatBackground(
@@ -134,6 +154,16 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   elfInfo,
   onLoadElfFile,
   onExportElf,
+  getFramebuffer,
+  getVgaText,
+  onClearDisplay,
+  benchmarks,
+  onCaptureBenchmark,
+  onClearBenchmarks,
+  liveTrace,
+  baselineTrace,
+  onPinBaselineTrace,
+  onClearBaselineTrace,
 }) => {
   const [addrInput, setAddrInput] = useState(formatHex64(memoryAddress, 6));
   const [selectedByteAddr, setSelectedByteAddr] = useState<bigint>(memoryAddress);
@@ -407,9 +437,13 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
 
   const tabs: { id: InspectorTab; label: string }[] = [
     { id: 'disasm', label: 'Disasm' },
+    { id: 'encode', label: 'Encode' },
     { id: 'cfg', label: 'CFG' },
     { id: 'memory', label: 'Memory' },
     { id: 'stack', label: 'Stack' },
+    { id: 'display', label: 'Display' },
+    { id: 'bits', label: 'Bits' },
+    { id: 'bench', label: 'Bench' },
     { id: 'trace', label: 'Trace' },
     { id: 'vfs', label: 'VFS' },
     { id: 'tests', label: 'Tests' },
@@ -652,6 +686,15 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
         </div>
       )}
 
+      {/* Interactive Encoding & Bitfield Breakdown tab */}
+      {activeTab === 'encode' && (
+        <EncodingPanel
+          program={program}
+          currentRip={snapshot.regs.rip}
+          onJumpToLine={onJumpToLine}
+        />
+      )}
+
       {/* Control-Flow Graph (CFG) tab */}
       {activeTab === 'cfg' && (
         <CfgPanel
@@ -660,6 +703,32 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
           branchStats={snapshot.branchStats}
           currentRip={snapshot.regs.rip}
           onJumpToLine={onJumpToLine}
+        />
+      )}
+
+      {/* Virtual GUI Framebuffer & VGA Text Display tab */}
+      {activeTab === 'display' && (
+        <DisplayPanel
+          getFramebuffer={getFramebuffer}
+          getVgaText={getVgaText}
+          fbVersion={snapshot.fbVersion}
+          onClearDisplay={onClearDisplay}
+        />
+      )}
+
+      {/* Bitfield & IEEE-754 Calculator tab */}
+      {activeTab === 'bits' && <BitfieldPanel />}
+
+      {/* Routine Benchmark & Trace Diff tab */}
+      {activeTab === 'bench' && (
+        <BenchmarkDiffPanel
+          benchmarks={benchmarks}
+          onCaptureBenchmark={onCaptureBenchmark}
+          onClearBenchmarks={onClearBenchmarks}
+          liveTrace={liveTrace}
+          baselineTrace={baselineTrace}
+          onPinBaselineTrace={onPinBaselineTrace}
+          onClearBaselineTrace={onClearBaselineTrace}
         />
       )}
 

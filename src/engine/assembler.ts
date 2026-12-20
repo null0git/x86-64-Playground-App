@@ -2,11 +2,14 @@ import {
   AssembledInstruction,
   AssemblerDialect,
   CompiledProgram,
+  CpuMode,
   Diagnostic,
+  EncodingBreakdown,
   Operand,
 } from './types';
 import { buildElf64Binary } from './elf';
 import { preprocessAssembly } from './preprocessor';
+import { encodeInstruction } from './encoder';
 
 export const TEXT_BASE = 0x401000n;
 export const DATA_BASE = 0x402000n;
@@ -50,7 +53,8 @@ const VALID_CONDS = new Set([
 ]);
 
 const STRING_MNEMONICS = new Set([
-  'movsb', 'movsw', 'movsd', 'movsq', 'stosb', 'stosw', 'stosd', 'stosq', 'cmpsb', 'scasb',
+  'movsb', 'movsw', 'movsd', 'movsq', 'stosb', 'stosw', 'stosd', 'stosq',
+  'lodsb', 'lodsw', 'lodsd', 'lodsq', 'cmpsb', 'scasb',
 ]);
 
 const BASE_MNEMONICS = new Set([
@@ -60,10 +64,11 @@ const BASE_MNEMONICS = new Set([
   'and', 'or', 'xor', 'test', 'cmp',
   'shl', 'sal', 'shr', 'sar',
   'jmp', 'call', 'ret', 'leave', 'loop',
-  'nop', 'hlt', 'int', 'int3', 'syscall',
+  'nop', 'hlt', 'int', 'int3', 'syscall', 'cli', 'sti',
   'cdq', 'cqo', 'cdqe',
   'cld', 'std',
-  'movsb', 'movsw', 'movsd', 'movsq', 'stosb', 'stosw', 'stosd', 'stosq', 'cmpsb', 'scasb',
+  'movsb', 'movsw', 'movsd', 'movsq', 'stosb', 'stosw', 'stosd', 'stosq',
+  'lodsb', 'lodsw', 'lodsd', 'lodsq', 'cmpsb', 'scasb',
   'bswap', 'popcnt', 'cmpxchg',
   'movaps', 'movups', 'movdqa', 'movdqu', 'movq',
   'addps', 'subps', 'mulps', 'divps',
@@ -77,8 +82,9 @@ const BASE_MNEMONICS = new Set([
 
 const NO_OPERAND_MNEMONICS = new Set([
   'nop', 'hlt', 'int3', 'syscall', 'leave', 'cdq', 'cqo', 'cdqe',
-  'pushfq', 'popfq', 'cld', 'std',
-  'movsb', 'movsw', 'movsq', 'stosb', 'stosw', 'stosd', 'stosq', 'cmpsb', 'scasb',
+  'pushfq', 'popfq', 'cld', 'std', 'cli', 'sti',
+  'movsb', 'movsw', 'movsq', 'stosb', 'stosw', 'stosd', 'stosq',
+  'lodsb', 'lodsw', 'lodsd', 'lodsq', 'cmpsb', 'scasb',
 ]);
 
 const ONE_OPERAND_MNEMONICS = new Set([
@@ -986,6 +992,7 @@ export function assembleProgram(
   source: string,
   dialect: AssemblerDialect,
   includes?: Record<string, string>,
+  cpuModeParam: CpuMode = 'x86-64',
 ): CompiledProgram {
   const diagnostics: Diagnostic[] = [];
   const symbols = new Map<string, bigint>();
@@ -997,6 +1004,8 @@ export function assembleProgram(
   let hasExplicitEntry = false;
   let currentSection: 'text' | 'data' | 'rodata' | 'bss' = 'text';
   let lastGlobalLabel = '';
+  let cpuMode: CpuMode = cpuModeParam;
+  let orgBase: bigint | null = null;
 
   const pre = preprocessAssembly(source, includes);
   diagnostics.push(...pre.diagnostics);
@@ -1009,8 +1018,24 @@ export function assembleProgram(
     let line = stripComment(rawLines[i].text, dialect).trim();
     if (!line) continue;
 
+    // Handle org 0x7c00 (Real Mode / flat binary origin)
+    const orgMatch = line.match(/^(?:\[?org\]?)\s+([^\]]+)\]?$/i);
+    if (orgMatch) {
+      const val = parseIntLiteral(orgMatch[1].trim());
+      if (val !== null) orgBase = val;
+      continue;
+    }
+
+    // Handle [bits 16|32|64] / bits 16|32|64
+    const bitsMatch = line.match(/^\[?bits\s+(16|32|64)\]?$/i);
+    if (bitsMatch) {
+      const b = bitsMatch[1];
+      cpuMode = b === '16' ? 'real-16' : b === '32' ? 'x86-32' : 'x86-64';
+      continue;
+    }
+
     // FASM / NASM / GAS directives
-    if (/^format\s+/i.test(line) || /^bits\s+/i.test(line) || /^\.intel_syntax/i.test(line) || /^\.att_syntax/i.test(line) || /^\.text$/i.test(line) || /^\.data$/i.test(line) || /^\.bss$/i.test(line) || /^\.rodata$/i.test(line) || /^\.align\b/i.test(line) || /^align\b/i.test(line) || /^extern\b/i.test(line) || /^\.extern\b/i.test(line)) {
+    if (/^format\s+/i.test(line) || /^\.intel_syntax/i.test(line) || /^\.att_syntax/i.test(line) || /^\.text$/i.test(line) || /^\.data$/i.test(line) || /^\.bss$/i.test(line) || /^\.rodata$/i.test(line) || /^\.align\b/i.test(line) || /^align\b/i.test(line) || /^extern\b/i.test(line) || /^\.extern\b/i.test(line) || /^times\s+/i.test(line)) {
       if (/^\.text$/i.test(line)) currentSection = 'text';
       else if (/^\.data$/i.test(line)) currentSection = 'data';
       else if (/^\.rodata$/i.test(line)) currentSection = 'rodata';
@@ -1047,12 +1072,13 @@ export function assembleProgram(
     if (gasEqu) {
       const name = gasEqu[1];
       const expr = gasEqu[2];
+      const activeDataBase = orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE;
       const curAddr =
         currentSection === 'text'
-          ? TEXT_BASE
+          ? (orgBase ?? TEXT_BASE)
           : currentSection === 'bss'
             ? BSS_BASE + BigInt(bssOffset)
-            : DATA_BASE + BigInt(dataBytesArr.length);
+            : activeDataBase + BigInt(dataBytesArr.length);
       const val = evalSimpleExpr(expr, symbols, curAddr);
       if (val !== null) {
         symbols.set(name, val);
@@ -1084,8 +1110,9 @@ export function assembleProgram(
     if (nasmEqu) {
       const name = nasmEqu[1];
       const expr = nasmEqu[2];
+      const activeDataBase = orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE;
       const curAddr =
-        currentSection === 'bss' ? BSS_BASE + BigInt(bssOffset) : DATA_BASE + BigInt(dataBytesArr.length);
+        currentSection === 'bss' ? BSS_BASE + BigInt(bssOffset) : activeDataBase + BigInt(dataBytesArr.length);
       const val = evalSimpleExpr(expr, symbols, curAddr);
       if (val !== null) {
         symbols.set(name, val);
@@ -1110,7 +1137,8 @@ export function assembleProgram(
         } else {
           definedLabels.add(label);
         }
-        symbols.set(label, DATA_BASE + BigInt(dataBytesArr.length));
+        const activeDataBase = orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE;
+        symbols.set(label, activeDataBase + BigInt(dataBytesArr.length));
       }
       if (!line) continue;
 
@@ -1183,12 +1211,13 @@ export function assembleProgram(
   }
 
   // Pass 2: Assign exact addresses to text labels & instructions
+  const textBase = orgBase ?? TEXT_BASE;
   const instructions: AssembledInstruction[] = [];
   const textBytesArr: number[] = [];
-  let pc = TEXT_BASE;
+  let pc = textBase;
   lastGlobalLabel = '';
 
-  // First record label addresses using estimated instruction lengths
+  // First record label addresses using real instruction encodings
   const pendingInstructions: {
     lineNo: number;
     label?: string;
@@ -1197,6 +1226,8 @@ export function assembleProgram(
     operandsRaw: string;
     operands: Operand[];
     bytes: Uint8Array;
+    encoding: EncodingBreakdown;
+    estCycles: number;
     scope: string;
   }[] = [];
 
@@ -1263,10 +1294,7 @@ export function assembleProgram(
       continue;
     }
 
-    const baseBytes = encodeApproxBytes(mnemonic, operands);
-    const bytes = repPrefix
-      ? new Uint8Array([repPrefix === 'repne' || repPrefix === 'repnz' ? 0xf2 : 0xf3, ...baseBytes])
-      : baseBytes;
+    const encoded = encodeInstruction(mnemonic, operands, repPrefix, cpuMode);
     pendingInstructions.push({
       lineNo: pl.lineNo,
       label: pl.label,
@@ -1274,10 +1302,12 @@ export function assembleProgram(
       mnemonic,
       operandsRaw,
       operands,
-      bytes,
+      bytes: encoded.bytes,
+      encoding: encoded.encoding,
+      estCycles: encoded.estCycles,
       scope: lastGlobalLabel,
     });
-    pc += BigInt(bytes.length);
+    pc += BigInt(encoded.bytes.length);
   }
 
   // Pass 3: Resolve scoped local labels (e.g., ".loop" -> "_start.loop") & constants
@@ -1337,7 +1367,7 @@ export function assembleProgram(
       return op;
     });
 
-    const address = TEXT_BASE + BigInt(textBytesArr.length);
+    const address = textBase + BigInt(textBytesArr.length);
     for (const b of p.bytes) textBytesArr.push(b);
 
     instructions.push({
@@ -1349,6 +1379,8 @@ export function assembleProgram(
       operands: resolvedOps,
       sourceLine: p.lineNo,
       label: p.label,
+      encoding: p.encoding,
+      estCycles: p.estCycles,
     });
   }
 
@@ -1360,7 +1392,7 @@ export function assembleProgram(
     });
   }
 
-  const entryPoint = symbols.get(globalEntry) ?? symbols.get('_start') ?? symbols.get('main') ?? TEXT_BASE;
+  const entryPoint = symbols.get(globalEntry) ?? symbols.get('_start') ?? symbols.get('main') ?? textBase;
 
   if (instructions.length === 0 && diagnostics.filter((d) => d.severity === 'error').length === 0) {
     diagnostics.push({
@@ -1372,9 +1404,10 @@ export function assembleProgram(
 
   const program: CompiledProgram = {
     dialect,
+    cpuMode,
     entryPoint,
-    textBase: TEXT_BASE,
-    dataBase: DATA_BASE,
+    textBase,
+    dataBase: orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE,
     bssBase: BSS_BASE,
     textBytes: new Uint8Array(textBytesArr),
     dataBytes: new Uint8Array(dataBytesArr),
@@ -1387,7 +1420,7 @@ export function assembleProgram(
     macroStats: { macros: pre.macroCount, repExpansions: pre.repExpansions },
   };
 
-  if (program.ok) {
+  if (program.ok && cpuMode === 'x86-64') {
     program.elfBytes = buildElf64Binary(program);
   }
 

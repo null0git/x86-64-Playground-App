@@ -4,17 +4,29 @@ import {
   CPUSnapshot,
   CallFrame,
   CompiledProgram,
+  CpuMode,
   GP_REGISTERS,
   MemoryHeatEntry,
+  MemoryProtections,
   MemoryWatchpoint,
   OpenFdInfo,
   Operand,
   RegisterName,
   RunStatus,
+  TraceEntry,
   VfsFile,
   XMM_COUNT,
 } from './types';
 import { evalDebugExpr } from './expr';
+
+export const FB_BASE = 0x500000n;
+export const FB_WIDTH = 160;
+export const FB_HEIGHT = 100;
+export const FB_BYTES = FB_WIDTH * FB_HEIGHT * 4; // 64 KB RGBA
+export const VGA_BASE = 0xb8000n;
+export const VGA_COLS = 80;
+export const VGA_ROWS = 25;
+export const VGA_BYTES = VGA_COLS * VGA_ROWS * 2; // 4 KB text+attr
 
 const MASK_8 = 0xffn;
 const MASK_16 = 0xffffn;
@@ -213,6 +225,36 @@ export class X64Emulator {
   private activeDeltas: { addr: bigint; oldVal: number; newVal: number }[] | null = null;
   private maxHistory = 128;
 
+  // CPU mode, virtual GUI framebuffer (0x500000), & VGA text mode (0xB8000)
+  private cpuMode: CpuMode = 'x86-64';
+  private framebuffer = new Uint8Array(FB_BYTES);
+  private vgaText = new Uint8Array(VGA_BYTES);
+  private vgaCursor = 0;
+  private fbVersion = 0;
+
+  // Memory protections & fault simulation
+  private protections: MemoryProtections = {
+    nx: true,
+    roText: true,
+    stackCanary: false,
+    aslr: false,
+    unalignedWarn: true,
+  };
+  private aslrOffset = 0n;
+  private lastFault: string | null = null;
+  private warnings: string[] = [];
+
+  // Live ghost annotations, cycle estimator & trace recording
+  private lastGhostAnnotation: { line: number; text: string } | null = null;
+  private memReadBytes = 0;
+  private memWriteBytes = 0;
+  private stepMemReads = 0;
+  private stepMemWrites = 0;
+  private estCycles = 0;
+  private recordTrace = true;
+  private traceEntries: TraceEntry[] = [];
+  private readonly maxTraceEntries = 2000;
+
   constructor(lowRamMode = true) {
     this.lowRamMode = lowRamMode;
     const arenaBytes = lowRamMode ? 256 * 1024 : 1024 * 1024;
@@ -271,11 +313,27 @@ export class X64Emulator {
     this.trackingHeat = false;
     this.memSnapshot = null;
     this.patchHistory = [];
+    this.cpuMode = program.cpuMode ?? 'x86-64';
+    this.framebuffer.fill(0);
+    this.vgaText.fill(0);
+    this.vgaCursor = 0;
+    this.fbVersion++;
+    this.lastFault = null;
+    this.warnings = [];
+    this.lastGhostAnnotation = null;
+    this.memReadBytes = 0;
+    this.memWriteBytes = 0;
+    this.estCycles = 0;
+    this.traceEntries = [];
+    this.aslrOffset = this.protections.aslr
+      ? BigInt((Math.floor(Math.random() * 12) + 1) * 0x100)
+      : 0n;
+    this.stackBase = 0x7fffffffe000n - this.aslrOffset;
 
-    // Load .text & .data into virtual arena
-    this.writeBytes(program.textBase, program.textBytes);
+    // Load .text & .data into virtual arena (supports Real Mode org 0x7c00)
+    this.writeBytesRaw(program.textBase, program.textBytes);
     if (program.dataBytes.length > 0) {
-      this.writeBytes(program.dataBase, program.dataBytes);
+      this.writeBytesRaw(program.dataBase, program.dataBytes);
     }
 
     for (let i = 0; i < program.instructions.length; i++) {
@@ -430,15 +488,92 @@ export class X64Emulator {
     }
   }
 
-  private translateAddr(addr: bigint): { buf: Uint8Array; offset: number } | null {
+  public setProtections(prot: MemoryProtections): void {
+    this.protections = { ...prot };
+  }
+
+  public getProtections(): MemoryProtections {
+    return { ...this.protections };
+  }
+
+  public setTraceRecording(enabled: boolean): void {
+    this.recordTrace = enabled;
+  }
+
+  public getTrace(): TraceEntry[] {
+    return this.traceEntries;
+  }
+
+  public clearTrace(): void {
+    this.traceEntries = [];
+  }
+
+  public getFramebuffer(): Uint8Array {
+    return this.framebuffer;
+  }
+
+  public getVgaText(): Uint8Array {
+    return this.vgaText;
+  }
+
+  public clearDisplay(): void {
+    this.framebuffer.fill(0);
+    this.vgaText.fill(0);
+    this.vgaCursor = 0;
+    this.fbVersion++;
+  }
+
+  private putVgaChar(chCode: number): void {
+    if (chCode === 10 || chCode === 13) {
+      if (chCode === 10) {
+        const row = Math.floor(this.vgaCursor / VGA_COLS);
+        this.vgaCursor = Math.min(VGA_COLS * VGA_ROWS - 1, (row + 1) * VGA_COLS);
+      }
+      this.fbVersion++;
+      return;
+    }
+    if (this.vgaCursor >= VGA_COLS * VGA_ROWS) {
+      this.vgaText.copyWithin(0, VGA_COLS * 2);
+      this.vgaText.fill(0, (VGA_ROWS - 1) * VGA_COLS * 2);
+      this.vgaCursor = (VGA_ROWS - 1) * VGA_COLS;
+    }
+    const off = this.vgaCursor * 2;
+    this.vgaText[off] = chCode & 0xff;
+    this.vgaText[off + 1] = 0x0f;
+    this.vgaCursor++;
+    this.fbVersion++;
+  }
+
+  private writeBytesRaw(addr: bigint, bytes: Uint8Array): void {
+    for (let i = 0; i < bytes.length; i++) {
+      const loc = this.translateAddr(addr + BigInt(i));
+      if (loc) loc.buf[loc.offset] = bytes[i];
+    }
+  }
+
+  private translateAddr(addr: bigint): { buf: Uint8Array; offset: number; seg: 'mem' | 'stack' | 'fb' | 'vga' } | null {
+    // 1. Virtual GUI Framebuffer (0x500000..0x50FA00)
+    if (addr >= FB_BASE && addr < FB_BASE + BigInt(FB_BYTES)) {
+      return { buf: this.framebuffer, offset: Number(addr - FB_BASE), seg: 'fb' };
+    }
+    // 2. VGA Text Console (0xB8000..0xB8FA0)
+    if (addr >= VGA_BASE && addr < VGA_BASE + BigInt(VGA_BYTES)) {
+      return { buf: this.vgaText, offset: Number(addr - VGA_BASE), seg: 'vga' };
+    }
+    // 3. Real Mode 16-bit low origin (e.g. 0x7c00)
+    if (addr >= 0x7000n && addr < 0x10000n) {
+      return { buf: this.memory, offset: Number(addr - 0x7000n), seg: 'mem' };
+    }
+    // 4. Main virtual arena (0x400000..)
     const lowStart = this.memBase;
     const lowEnd = lowStart + BigInt(this.memory.byteLength);
     if (addr >= lowStart && addr < lowEnd) {
-      return { buf: this.memory, offset: Number(addr - lowStart) };
+      return { buf: this.memory, offset: Number(addr - lowStart), seg: 'mem' };
     }
+    // 5. Stack segment
     const stkStart = this.stackBase - BigInt(this.stackSize);
     if (addr >= stkStart && addr < this.stackBase) {
-      return { buf: this.stackMemory, offset: Number(addr - stkStart) };
+      return { buf: this.stackMemory, offset: Number(addr - stkStart), seg: 'stack' };
     }
     return null;
   }
@@ -515,34 +650,68 @@ export class X64Emulator {
   }
 
   public readMem(addr: bigint, size: 8 | 16 | 32 | 64): bigint {
+    if (addr === 0n && this.protections.nx) {
+      this.lastFault = 'SIGSEGV: Null pointer dereference on read (0x0).';
+      throw new Error(this.lastFault);
+    }
     const n = size / 8;
+    if (this.protections.unalignedWarn && n > 1 && addr % BigInt(n) !== 0n && this.warnings.length < 20) {
+      this.warnings.push(`Unaligned ${size}-bit read at 0x${addr.toString(16)}`);
+    }
+    this.memReadBytes += n;
+    this.stepMemReads += n;
     let val = 0n;
     for (let i = 0; i < n; i++) {
       const target = addr + BigInt(i);
       const loc = this.translateAddr(target);
       const b = loc ? BigInt(loc.buf[loc.offset]) : 0n;
-      if (loc) this.recordHeat(target, 'r');
+      if (loc && loc.seg !== 'fb' && loc.seg !== 'vga') this.recordHeat(target, 'r');
       val |= b << BigInt(i * 8);
     }
     return val;
   }
 
   public writeMem(addr: bigint, val: bigint, size: 8 | 16 | 32 | 64): void {
+    if (addr === 0n) {
+      this.lastFault = 'SIGSEGV: Null pointer dereference on write (0x0).';
+      throw new Error(this.lastFault);
+    }
+    if (
+      this.protections.roText &&
+      this.program &&
+      this.program.textBytes.length > 0 &&
+      addr >= this.program.textBase &&
+      addr < this.program.textBase + BigInt(this.program.textBytes.length)
+    ) {
+      this.lastFault = `SIGSEGV: Write to read-only .text section at 0x${addr.toString(16)}.`;
+      throw new Error(this.lastFault);
+    }
     const n = size / 8;
+    if (this.protections.unalignedWarn && n > 1 && addr % BigInt(n) !== 0n && this.warnings.length < 20) {
+      this.warnings.push(`Unaligned ${size}-bit write at 0x${addr.toString(16)}`);
+    }
+    this.memWriteBytes += n;
+    this.stepMemWrites += n;
     let v = BigInt.asUintN(size, val);
+    let touchedDisplay = false;
     for (let i = 0; i < n; i++) {
       const target = addr + BigInt(i);
       const loc = this.translateAddr(target);
       const nextByte = Number(v & 0xffn);
       if (loc) {
-        if (this.activeDeltas) {
-          this.activeDeltas.push({ addr: target, oldVal: loc.buf[loc.offset], newVal: nextByte });
+        if (loc.seg === 'fb' || loc.seg === 'vga') {
+          touchedDisplay = true;
+        } else {
+          if (this.activeDeltas) {
+            this.activeDeltas.push({ addr: target, oldVal: loc.buf[loc.offset], newVal: nextByte });
+          }
+          this.recordHeat(target, 'w');
         }
         loc.buf[loc.offset] = nextByte;
-        this.recordHeat(target, 'w');
       }
       v >>= 8n;
     }
+    if (touchedDisplay) this.fbVersion++;
   }
 
   private readXmmOperand(op: Operand): [bigint, bigint] {
@@ -1708,6 +1877,22 @@ export class X64Emulator {
           }
           break;
         }
+        case 'cli':
+        case 'sti': {
+          break;
+        }
+        case 'lodsb':
+        case 'lodsw':
+        case 'lodsd':
+        case 'lodsq': {
+          const unit: 8 | 16 | 32 | 64 = m === 'lodsb' ? 8 : m === 'lodsw' ? 16 : m === 'lodsd' ? 32 : 64;
+          const stepSz = BigInt(unit / 8) * (this.flags.df ? -1n : 1n);
+          const v = this.readMem(this.regs.rsi, unit);
+          const regTarget = unit === 8 ? 'al' : unit === 16 ? 'ax' : unit === 32 ? 'eax' : 'rax';
+          this.setReg(regTarget, v);
+          this.regs.rsi = (this.regs.rsi + stepSz) & MASK_64;
+          break;
+        }
         case 'syscall': {
           this.executeSyscall(false);
           if ((this.status as RunStatus) === 'waiting_input') {
@@ -1718,8 +1903,34 @@ export class X64Emulator {
           break;
         }
         case 'int': {
-          if (d?.imm === 0x80n) this.executeSyscall(true);
-          else if (d?.imm === 3n) this.status = 'paused';
+          if (d?.imm === 0x80n) {
+            this.executeSyscall(true);
+          } else if (d?.imm === 0x10n) {
+            // BIOS video teletype interrupt (ah = 0x0E prints al)
+            const ah = (this.regs.rax >> 8n) & 0xffn;
+            const al = Number(this.regs.rax & 0xffn);
+            if (ah === 0x0en) {
+              const ch = String.fromCharCode(al);
+              this.stdout += ch;
+              this.putVgaChar(al);
+            } else if (ah === 0x00n) {
+              this.clearDisplay();
+            }
+            this.syscallsExecuted++;
+          } else if (d?.imm === 0x16n) {
+            // BIOS keyboard wait
+            if (this.stdinBuffer.length === 0) {
+              this.status = 'waiting_input';
+              this.activeDeltas = null;
+              this.trackingHeat = false;
+              return false;
+            }
+            const code = this.stdinBuffer.charCodeAt(0);
+            this.stdinBuffer = this.stdinBuffer.slice(1);
+            this.regs.rax = (this.regs.rax & ~0xffn) | BigInt(code & 0xff);
+          } else if (d?.imm === 3n) {
+            this.status = 'paused';
+          }
           break;
         }
         default: {
@@ -1769,13 +1980,72 @@ export class X64Emulator {
         this.regs.rip = nextAddr;
       }
 
+      if (poppedCall && this.protections.stackCanary && this.regs.rip !== poppedCall.returnAddr) {
+        this.lastFault = `SIGABRT: Stack smashing detected — saved return address corrupted (expected 0x${poppedCall.returnAddr.toString(16)}, got 0x${this.regs.rip.toString(16)}).`;
+        throw new Error(this.lastFault);
+      }
+
+      if (branched && this.protections.nx && this.program) {
+        const tgt = this.regs.rip;
+        const inText =
+          tgt >= this.program.textBase &&
+          tgt < this.program.textBase + BigInt(Math.max(1, this.program.textBytes.length));
+        if (!inText && (this.status as RunStatus) !== 'exited') {
+          this.lastFault = `SIGSEGV: NX violation — attempted to execute non-executable address 0x${tgt.toString(16)}.`;
+          throw new Error(this.lastFault);
+        }
+      }
+
       this.instructionsExecuted++;
+      this.estCycles += instr.estCycles ?? 1;
       this.opcodeCounts.set(m, (this.opcodeCounts.get(m) ?? 0) + 1);
       if (this.status === 'ready') this.status = 'paused';
       if (this.pendingWatchpointHit) {
         this.lastWatchpointHit = this.pendingWatchpointHit;
         this.pendingWatchpointHit = null;
       }
+
+      // Compute compact inline ghost annotation & optional trace entry
+      const changedMap: Record<string, string> = {};
+      const parts: string[] = [];
+      for (const r of GP_REGISTERS) {
+        if (r !== 'rip' && this.regs[r] !== beforeRegs[r]) {
+          const hex = '0x' + this.regs[r].toString(16);
+          changedMap[r] = hex;
+          if (parts.length < 3) parts.push(`${r} → ${hex}`);
+        }
+      }
+      const flagDiff: string[] = [];
+      if (this.flags.zf !== beforeFlags.zf) flagDiff.push(`ZF=${+this.flags.zf}`);
+      if (this.flags.cf !== beforeFlags.cf) flagDiff.push(`CF=${+this.flags.cf}`);
+      if (this.flags.sf !== beforeFlags.sf) flagDiff.push(`SF=${+this.flags.sf}`);
+      if (this.flags.of !== beforeFlags.of) flagDiff.push(`OF=${+this.flags.of}`);
+      const ghostText = [...parts, ...flagDiff].join('  ');
+      if (ghostText) {
+        this.lastGhostAnnotation = { line: instr.sourceLine, text: ghostText };
+      }
+
+      if (this.recordTrace && this.traceEntries.length < this.maxTraceEntries) {
+        const flStr =
+          (this.flags.cf ? 'C' : '') +
+          (this.flags.zf ? 'Z' : '') +
+          (this.flags.sf ? 'S' : '') +
+          (this.flags.of ? 'O' : '') || '-';
+        this.traceEntries.push({
+          step: this.instructionsExecuted,
+          address: '0x' + instr.address.toString(16),
+          line: instr.sourceLine,
+          mnemonic: m,
+          operandsRaw: instr.operandsRaw,
+          changedRegs: changedMap,
+          flags: flStr,
+          memReads: this.stepMemReads,
+          memWrites: this.stepMemWrites,
+        });
+      }
+      this.stepMemReads = 0;
+      this.stepMemWrites = 0;
+
       this.activeDeltas = null;
       this.trackingHeat = false;
 
@@ -2045,6 +2315,16 @@ export class X64Emulator {
       coveredLines: Array.from(this.coveredLines),
       branchStats: Array.from(this.branchStats.values()),
       patchCount: this.patchHistory.length,
+      cpuMode: this.cpuMode,
+      lastFault: this.lastFault,
+      lastGhostAnnotation: this.lastGhostAnnotation,
+      warnings: [...this.warnings],
+      aslrOffset: this.aslrOffset,
+      memReadBytes: this.memReadBytes,
+      memWriteBytes: this.memWriteBytes,
+      estCycles: this.estCycles,
+      traceCount: this.traceEntries.length,
+      fbVersion: this.fbVersion,
     };
   }
 }
