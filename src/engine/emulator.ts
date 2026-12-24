@@ -733,9 +733,12 @@ export class X64Emulator {
       }
       return 0n;
     }
-    // Virtual Hardware & Embedded Lab MMIO (0x520000..0x5207FF)
+    // Virtual Hardware & Embedded Lab MMIO (0x520000..0x520FFF)
     if (addr >= HW_MMIO_BASE && addr < HW_MMIO_END) {
       const n = size / 8;
+      this.memReadBytes += n;
+      this.stepMemReads += n;
+      this.recordMemAccess(addr, n, 'r');
       let val = 0n;
       for (let i = 0; i < n; i++) {
         val |= BigInt(this.hardware.readByte(addr + BigInt(i))) << BigInt(i * 8);
@@ -785,9 +788,12 @@ export class X64Emulator {
       else if (addr === 0x510010n) this.pitTicks = 0;
       return;
     }
-    // Virtual Hardware & Embedded Lab MMIO (0x520000..0x5207FF)
+    // Virtual Hardware & Embedded Lab MMIO (0x520000..0x520FFF)
     if (addr >= HW_MMIO_BASE && addr < HW_MMIO_END) {
       const n = size / 8;
+      this.memWriteBytes += n;
+      this.stepMemWrites += n;
+      this.recordMemAccess(addr, n, 'w');
       let v = BigInt.asUintN(size, val);
       for (let i = 0; i < n; i++) {
         this.hardware.writeByte(addr + BigInt(i), Number(v & 0xffn));
@@ -1485,6 +1491,94 @@ export class X64Emulator {
           this.writeOp(d, r, sz);
           break;
         }
+        case 'rol': {
+          const sz = this.operandSize(d, 64);
+          const mask = maskFor(sz);
+          const countMask = sz === 64 ? 63 : 31;
+          const rawCnt = Number(this.readOp(s, 8) & BigInt(countMask));
+          let r = this.readOp(d, sz);
+          if (rawCnt > 0) {
+            const rot = rawCnt % sz;
+            if (rot > 0) {
+              r = ((r << BigInt(rot)) | (r >> BigInt(sz - rot))) & mask;
+            }
+            this.flags.cf = (r & 1n) !== 0n;
+            if (rawCnt === 1) {
+              const msb = (r & signBit(sz)) !== 0n;
+              this.flags.of = msb !== this.flags.cf;
+            }
+            this.writeOp(d, r, sz);
+          }
+          break;
+        }
+        case 'ror': {
+          const sz = this.operandSize(d, 64);
+          const mask = maskFor(sz);
+          const countMask = sz === 64 ? 63 : 31;
+          const rawCnt = Number(this.readOp(s, 8) & BigInt(countMask));
+          let r = this.readOp(d, sz);
+          if (rawCnt > 0) {
+            const rot = rawCnt % sz;
+            if (rot > 0) {
+              r = ((r >> BigInt(rot)) | (r << BigInt(sz - rot))) & mask;
+            }
+            const msb = (r & signBit(sz)) !== 0n;
+            this.flags.cf = msb;
+            if (rawCnt === 1) {
+              const msb2 = (r & (1n << BigInt(sz - 2))) !== 0n;
+              this.flags.of = msb !== msb2;
+            }
+            this.writeOp(d, r, sz);
+          }
+          break;
+        }
+        case 'rcl': {
+          const sz = this.operandSize(d, 64);
+          const mask = maskFor(sz);
+          const countMask = sz === 64 ? 63 : 31;
+          const rawCnt = Number(this.readOp(s, 8) & BigInt(countMask));
+          let r = this.readOp(d, sz);
+          let cf = this.flags.cf ? 1n : 0n;
+          const steps = rawCnt % (sz + 1);
+          for (let i = 0; i < steps; i++) {
+            const oldMsb = (r >> BigInt(sz - 1)) & 1n;
+            r = ((r << 1n) | cf) & mask;
+            cf = oldMsb;
+          }
+          if (rawCnt > 0) {
+            this.flags.cf = cf === 1n;
+            if (rawCnt === 1) {
+              const msb = (r & signBit(sz)) !== 0n;
+              this.flags.of = msb !== this.flags.cf;
+            }
+            this.writeOp(d, r, sz);
+          }
+          break;
+        }
+        case 'rcr': {
+          const sz = this.operandSize(d, 64);
+          const mask = maskFor(sz);
+          const countMask = sz === 64 ? 63 : 31;
+          const rawCnt = Number(this.readOp(s, 8) & BigInt(countMask));
+          let r = this.readOp(d, sz);
+          let cf = this.flags.cf ? 1n : 0n;
+          const steps = rawCnt % (sz + 1);
+          for (let i = 0; i < steps; i++) {
+            const oldLsb = r & 1n;
+            r = ((r >> 1n) | (cf << BigInt(sz - 1))) & mask;
+            cf = oldLsb;
+          }
+          if (rawCnt > 0) {
+            this.flags.cf = cf === 1n;
+            if (rawCnt === 1) {
+              const msb = (r & signBit(sz)) !== 0n;
+              const msb2 = (r & (1n << BigInt(sz - 2))) !== 0n;
+              this.flags.of = msb !== msb2;
+            }
+            this.writeOp(d, r, sz);
+          }
+          break;
+        }
         case 'imul': {
           const sz = this.operandSize(d, 64);
           const a = toSigned(this.readOp(d, sz), sz);
@@ -1680,6 +1774,45 @@ export class X64Emulator {
           this.writeOp(d, ones, sz);
           break;
         }
+        case 'tzcnt': {
+          const sz = this.operandSize(d, 64);
+          const v = this.readOp(s, sz);
+          let count = 0;
+          if (v === 0n) {
+            count = sz;
+            this.flags.cf = true;
+            this.flags.zf = false;
+          } else {
+            let tmp = v;
+            while ((tmp & 1n) === 0n && count < sz) {
+              count++;
+              tmp >>= 1n;
+            }
+            this.flags.cf = false;
+            this.flags.zf = count === 0;
+          }
+          this.writeOp(d, BigInt(count), sz);
+          break;
+        }
+        case 'lzcnt': {
+          const sz = this.operandSize(d, 64);
+          const v = this.readOp(s, sz);
+          let count = 0;
+          if (v === 0n) {
+            count = sz;
+            this.flags.cf = true;
+            this.flags.zf = false;
+          } else {
+            for (let bit = sz - 1; bit >= 0; bit--) {
+              if ((v & (1n << BigInt(bit))) !== 0n) break;
+              count++;
+            }
+            this.flags.cf = false;
+            this.flags.zf = count === 0;
+          }
+          this.writeOp(d, BigInt(count), sz);
+          break;
+        }
         case 'cmpxchg': {
           const sz = this.operandSize(d, 64);
           const acc = this.regs.rax & maskFor(sz);
@@ -1786,6 +1919,26 @@ export class X64Emulator {
           const a = this.readXmmOperand(d);
           const b = this.readXmmOperand(s);
           this.writeXmmOperand(d, a[0] & b[0], a[1] & b[1]);
+          break;
+        }
+        case 'paddd':
+        case 'psubd':
+        case 'pcmpeqd': {
+          const a = this.readXmmOperand(d);
+          const b = this.readXmmOperand(s);
+          const applyPair = (x: bigint, y: bigint): bigint => {
+            const a0 = x & 0xffffffffn;
+            const a1 = (x >> 32n) & 0xffffffffn;
+            const b0 = y & 0xffffffffn;
+            const b1 = (y >> 32n) & 0xffffffffn;
+            const lane = (u: bigint, v: bigint): bigint => {
+              if (m === 'paddd') return (u + v) & 0xffffffffn;
+              if (m === 'psubd') return (u - v) & 0xffffffffn;
+              return u === v ? 0xffffffffn : 0n;
+            };
+            return lane(a0, b0) | (lane(a1, b1) << 32n);
+          };
+          this.writeXmmOperand(d, applyPair(a[0], b[0]), applyPair(a[1], b[1]));
           break;
         }
         case 'movss': {
@@ -2171,11 +2324,11 @@ export class X64Emulator {
       }
 
       this.instructionsExecuted++;
-      if (this.instructionsExecuted % 64 === 0) {
+      const tickRes = this.hardware.tick(this.instructionsExecuted);
+      if (tickRes.pitFired) {
         this.pitTicks++;
-        if (this.hardware.irqMask & 0x02) this.hardware.irqPending |= 0x02;
       }
-      if (this.hardware.tick(this.instructionsExecuted) && (this.hardware.irqMask & 0x08)) {
+      if (tickRes.wdtFired) {
         this.warnings.push('Watchdog Timer (WDT) expired — IRQ3 latched! Write 0xA5 to 0x5200C2 to kick.');
         this.status = 'paused';
       }

@@ -136,6 +136,7 @@ export const RemoteGdbPanel: React.FC<RemoteGdbPanelProps> = ({
 
   const snippets = [
     { id: 'attach', label: 'Attach GDB', cmd: `gdb -ex "target remote 127.0.0.1:${port || '1234'}"` },
+    { id: 'attach64', label: 'GDB x86-64', cmd: `gdb -ex "set architecture i386:x86-64" -ex "target remote 127.0.0.1:${port || '1234'}"` },
     { id: 'gdbserver', label: 'gdbserver', cmd: 'gdbserver :1234 ./program' },
     { id: 'qemu', label: 'QEMU 16/64', cmd: 'qemu-system-x86_64 -s -S -fda boot.bin' },
     { id: 'ws', label: 'websockify', cmd: 'websockify 8765 127.0.0.1:1234' },
@@ -228,7 +229,10 @@ export const RemoteGdbPanel: React.FC<RemoteGdbPanelProps> = ({
               </button>
             </div>
             <div className="text-[10px] text-[var(--text-muted)]">
-              Exposes live emulator registers (`g`/`G`/`p`/`P`), memory (`m`/`M`), breakpoints (`Z0`/`z0`), step (`s`), and continue (`c`) over TCP to external GDB/LLDB.
+              Exposes live emulator registers (<code>g</code>/<code>G</code>/<code>p</code>/<code>P</code>), memory (<code>m</code>/<code>M</code>), breakpoints (<code>Z0</code>/<code>z0</code>), step (<code>s</code>), and continue (<code>c</code>) over TCP to external GDB/LLDB with inline <code>target.xml</code> (<code>i386:x86-64</code>).
+            </div>
+            <div className="border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[10px] leading-snug text-amber-300">
+              Note for 32-bit MinGW GDB (<code>i686-pc-mingw32</code> / GDB 7.6): use <code>set architecture i386:x86-64</code> before connecting, or switch to a 64-bit GDB (<code>x86_64-w64-mingw32-gdb</code> / <code>gdb-multiarch</code>) if your build lacks x86-64 target support.
             </div>
           </div>
         ) : (

@@ -264,12 +264,45 @@ fn format_rsp_packet(payload: &str) -> String {
     format!("${}#{:02x}", payload, checksum)
 }
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use tauri::Emitter;
+
+const GDB_TARGET_XML: &str = concat!(
+    "<?xml version=\"1.0\"?>",
+    "<!DOCTYPE target SYSTEM \"gdb-target.dtd\">",
+    "<target version=\"1.0\">",
+    "<architecture>i386:x86-64</architecture>",
+    "<feature name=\"org.gnu.gdb.i386.core\">",
+    "<reg name=\"rax\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"rbx\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"rcx\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"rdx\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"rsi\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"rdi\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"rbp\" bitsize=\"64\" type=\"data_ptr\"/>",
+    "<reg name=\"rsp\" bitsize=\"64\" type=\"data_ptr\"/>",
+    "<reg name=\"r8\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"r9\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"r10\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"r11\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"r12\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"r13\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"r14\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"r15\" bitsize=\"64\" type=\"int64\"/>",
+    "<reg name=\"rip\" bitsize=\"64\" type=\"code_ptr\"/>",
+    "<reg name=\"eflags\" bitsize=\"32\" type=\"uint32\"/>",
+    "<reg name=\"cs\" bitsize=\"32\" type=\"uint32\"/>",
+    "<reg name=\"ss\" bitsize=\"32\" type=\"uint32\"/>",
+    "<reg name=\"ds\" bitsize=\"32\" type=\"uint32\"/>",
+    "<reg name=\"es\" bitsize=\"32\" type=\"uint32\"/>",
+    "<reg name=\"fs\" bitsize=\"32\" type=\"uint32\"/>",
+    "<reg name=\"gs\" bitsize=\"32\" type=\"uint32\"/>",
+    "</feature>",
+    "</target>"
+);
 
 struct GdbServerState {
     running: Arc<AtomicBool>,
@@ -277,6 +310,7 @@ struct GdbServerState {
     clients: Arc<AtomicUsize>,
     next_id: Arc<AtomicU64>,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>,
+    events: Arc<Mutex<VecDeque<Vec<String>>>>,
 }
 
 impl Default for GdbServerState {
@@ -287,12 +321,58 @@ impl Default for GdbServerState {
             clients: Arc::new(AtomicUsize::new(0)),
             next_id: Arc::new(AtomicU64::new(1)),
             pending: Arc::new(Mutex::new(HashMap::new())),
+            events: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 }
 
+fn push_gdb_event(events: &Arc<Mutex<VecDeque<Vec<String>>>>, item: Vec<String>) {
+    if let Ok(mut q) = events.lock() {
+        if q.len() >= 512 {
+            q.pop_front();
+        }
+        q.push_back(item);
+    }
+}
+
+fn handle_xfer_features_read(payload: &str) -> String {
+    let prefix = "qXfer:features:read:";
+    let rest = match payload.strip_prefix(prefix) {
+        Some(r) => r,
+        None => return String::new(),
+    };
+    let mut parts = rest.splitn(2, ':');
+    let annex = parts.next().unwrap_or("");
+    let range = parts.next().unwrap_or("");
+    if annex != "target.xml" {
+        return "E00".to_string();
+    }
+    let mut range_parts = range.splitn(2, ',');
+    let offset = usize::from_str_radix(range_parts.next().unwrap_or("0"), 16).unwrap_or(0);
+    let length = usize::from_str_radix(range_parts.next().unwrap_or("fff"), 16).unwrap_or(0xfff);
+    let bytes = GDB_TARGET_XML.as_bytes();
+    if offset >= bytes.len() {
+        return "l".to_string();
+    }
+    let end = bytes.len().min(offset.saturating_add(length.max(1)));
+    let slice = String::from_utf8_lossy(&bytes[offset..end]);
+    if end >= bytes.len() {
+        format!("l{}", slice)
+    } else {
+        format!("m{}", slice)
+    }
+}
+
+fn hex_encode_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
 fn forward_to_emulator(
-    app: &tauri::AppHandle,
+    events: &Arc<Mutex<VecDeque<Vec<String>>>>,
     pending: &Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>,
     next_id: &Arc<AtomicU64>,
     payload: &str,
@@ -302,29 +382,49 @@ fn forward_to_emulator(
     if let Ok(mut map) = pending.lock() {
         map.insert(id, tx);
     }
-    let _ = app.emit("gdb-server-request", vec![id.to_string(), payload.to_string()]);
-    match rx.recv_timeout(Duration::from_secs(4)) {
+    push_gdb_event(events, vec!["req".to_string(), id.to_string(), payload.to_string()]);
+    match rx.recv_timeout(Duration::from_secs(10)) {
         Ok(resp) => resp,
         Err(_) => {
             if let Ok(mut map) = pending.lock() {
                 map.remove(&id);
             }
-            "E01".to_string()
+            push_gdb_event(
+                events,
+                vec![
+                    "log".to_string(),
+                    format!("! Timeout waiting for emulator reply to packet '{}'", payload),
+                ],
+            );
+            // Unsupported/failed query fallback: empty string avoids fatal E01 on handshake probes.
+            if payload.starts_with('q') || payload.starts_with('Q') || payload.starts_with('v') {
+                String::new()
+            } else {
+                "E01".to_string()
+            }
         }
     }
 }
 
 fn handle_gdb_client(
     mut stream: TcpStream,
-    app: tauri::AppHandle,
     running: Arc<AtomicBool>,
     clients: Arc<AtomicUsize>,
     pending: Arc<Mutex<HashMap<u64, mpsc::Sender<String>>>>,
     next_id: Arc<AtomicU64>,
+    events: Arc<Mutex<VecDeque<Vec<String>>>>,
 ) {
     clients.fetch_add(1, Ordering::Relaxed);
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = app.emit("gdb-server-status", vec!["connected".to_string(), clients.load(Ordering::Relaxed).to_string()]);
+    push_gdb_event(
+        &events,
+        vec![
+            "status".to_string(),
+            "connected".to_string(),
+            clients.load(Ordering::Relaxed).to_string(),
+        ],
+    );
 
     let mut no_ack = false;
     let mut in_packet = false;
@@ -332,19 +432,28 @@ fn handle_gdb_client(
     let mut hash_left = 0usize;
     let mut pkt_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
+    let mut last_framed: Option<String> = None;
+    let mut closing = false;
 
-    while running.load(Ordering::Relaxed) {
+    while running.load(Ordering::Relaxed) && !closing {
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
                 for &b in &tmp[..n] {
-                    if b == 0x03 && !in_packet {
-                        // Ctrl+C interrupt
-                        let reply = forward_to_emulator(&app, &pending, &next_id, "CTRL_C");
-                        let _ = stream.write_all(format_rsp_packet(&reply).as_bytes());
-                        continue;
-                    }
                     if !in_packet {
+                        if b == 0x03 {
+                            let reply = forward_to_emulator(&events, &pending, &next_id, "CTRL_C");
+                            let framed = format_rsp_packet(&reply);
+                            last_framed = Some(framed.clone());
+                            let _ = stream.write_all(framed.as_bytes());
+                            continue;
+                        }
+                        if b == b'-' {
+                            if let Some(ref prev) = last_framed {
+                                let _ = stream.write_all(prev.as_bytes());
+                            }
+                            continue;
+                        }
                         if b == b'$' {
                             in_packet = true;
                             saw_hash = false;
@@ -366,28 +475,55 @@ fn handle_gdb_client(
                             let payload = String::from_utf8_lossy(&pkt_buf).to_string();
                             let response = match payload.as_str() {
                                 p if p.starts_with("qSupported") => {
-                                    "PacketSize=4000;QStartNoAckMode+;qXfer:features:read-".to_string()
+                                    "PacketSize=4000;QStartNoAckMode+;qXfer:features:read+".to_string()
                                 }
                                 "QStartNoAckMode" => {
                                     no_ack = true;
                                     "OK".to_string()
                                 }
-                                "qAttached" => "1".to_string(),
-                                "qTStatus" => "T0".to_string(),
+                                p if p.starts_with("qXfer:features:read:") => {
+                                    handle_xfer_features_read(p)
+                                }
+                                p if p.starts_with("qXfer:") => String::new(),
+                                p if p.starts_with("qAttached") => "1".to_string(),
+                                "qTStatus" => String::new(),
+                                "qTfV" | "qTsV" | "qTfP" | "qTsP" | "qTfSTM" | "qTsSTM" => "l".to_string(),
+                                "qOffsets" => "Text=0;Data=0;Bss=0".to_string(),
+                                p if p.starts_with("qSymbol") => "OK".to_string(),
                                 "qC" => "QC1".to_string(),
                                 "qfThreadInfo" => "m1".to_string(),
                                 "qsThreadInfo" => "l".to_string(),
-                                "vMustReplyEmpty" => "".to_string(),
+                                p if p.starts_with("qThreadExtraInfo") => hex_encode_ascii("x86-64 Playground"),
+                                "vMustReplyEmpty" => String::new(),
                                 "vCont?" => "vCont;c;s".to_string(),
+                                "vStopped" => "OK".to_string(),
                                 p if p.starts_with('H') => "OK".to_string(),
+                                p if p.starts_with('T') => "OK".to_string(),
+                                p if p.starts_with("QPassSignals")
+                                    || p.starts_with("QProgramSignals")
+                                    || p.starts_with("QThreadEvents")
+                                    || p.starts_with("QNonStop") =>
+                                {
+                                    "OK".to_string()
+                                }
                                 "D" | "k" => {
                                     let _ = stream.write_all(format_rsp_packet("OK").as_bytes());
+                                    closing = true;
                                     break;
                                 }
-                                other => forward_to_emulator(&app, &pending, &next_id, other),
+                                p if p.starts_with('q') || p.starts_with('Q') => String::new(),
+                                p if p.starts_with('v')
+                                    && !p.starts_with("vCont;s")
+                                    && !p.starts_with("vCont;c") =>
+                                {
+                                    String::new()
+                                }
+                                other => forward_to_emulator(&events, &pending, &next_id, other),
                             };
                             let framed = format_rsp_packet(&response);
+                            last_framed = Some(framed.clone());
                             if stream.write_all(framed.as_bytes()).is_err() {
+                                closing = true;
                                 break;
                             }
                         }
@@ -399,7 +535,10 @@ fn handle_gdb_client(
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
                 continue;
             }
             Err(_) => break,
@@ -407,17 +546,26 @@ fn handle_gdb_client(
     }
 
     clients.fetch_sub(1, Ordering::Relaxed);
-    let _ = app.emit("gdb-server-status", vec!["disconnected".to_string(), clients.load(Ordering::Relaxed).to_string()]);
+    push_gdb_event(
+        &events,
+        vec![
+            "status".to_string(),
+            "disconnected".to_string(),
+            clients.load(Ordering::Relaxed).to_string(),
+        ],
+    );
 }
 
 #[tauri::command]
 fn start_gdb_server(
-    app: tauri::AppHandle,
     state: tauri::State<'_, GdbServerState>,
     port: u16,
 ) -> Result<String, String> {
     if state.running.load(Ordering::Relaxed) {
-        return Ok(format!("Already running on 127.0.0.1:{}", *state.port.lock().unwrap()));
+        return Ok(format!(
+            "Already running on 127.0.0.1:{}",
+            state.port.lock().map(|p| *p).unwrap_or(port)
+        ));
     }
     let addr = format!("127.0.0.1:{}", port);
     let listener = TcpListener::bind(&addr)
@@ -428,28 +576,31 @@ fn start_gdb_server(
     if let Ok(mut p) = state.port.lock() {
         *p = port;
     }
+    if let Ok(mut q) = state.events.lock() {
+        q.clear();
+    }
 
     let running = Arc::clone(&state.running);
     let clients = Arc::clone(&state.clients);
     let pending = Arc::clone(&state.pending);
     let next_id = Arc::clone(&state.next_id);
-    let app_clone = app.clone();
+    let events = Arc::clone(&state.events);
 
     thread::spawn(move || {
         while running.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    let app_c = app_clone.clone();
                     let run_c = Arc::clone(&running);
                     let cli_c = Arc::clone(&clients);
                     let pen_c = Arc::clone(&pending);
                     let nxt_c = Arc::clone(&next_id);
+                    let evt_c = Arc::clone(&events);
                     thread::spawn(move || {
-                        handle_gdb_client(stream, app_c, run_c, cli_c, pen_c, nxt_c);
+                        handle_gdb_client(stream, run_c, cli_c, pen_c, nxt_c, evt_c);
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(40));
+                    thread::sleep(Duration::from_millis(30));
                 }
                 Err(_) => break,
             }
@@ -466,16 +617,39 @@ fn stop_gdb_server(state: tauri::State<'_, GdbServerState>) -> Result<String, St
     if let Ok(mut map) = state.pending.lock() {
         map.clear();
     }
+    if let Ok(mut q) = state.events.lock() {
+        q.clear();
+    }
     Ok("Stopped".to_string())
 }
 
 #[tauri::command]
 fn get_gdb_server_status(state: tauri::State<'_, GdbServerState>) -> Vec<String> {
     vec![
-        if state.running.load(Ordering::Relaxed) { "running" } else { "stopped" }.to_string(),
-        state.port.lock().map(|p| p.to_string()).unwrap_or_else(|_| "1234".to_string()),
+        if state.running.load(Ordering::Relaxed) {
+            "running"
+        } else {
+            "stopped"
+        }
+        .to_string(),
+        state
+            .port
+            .lock()
+            .map(|p| p.to_string())
+            .unwrap_or_else(|_| "1234".to_string()),
         state.clients.load(Ordering::Relaxed).to_string(),
     ]
+}
+
+#[tauri::command]
+fn gdb_server_poll(state: tauri::State<'_, GdbServerState>) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    if let Ok(mut q) = state.events.lock() {
+        while let Some(item) = q.pop_front() {
+            out.push(item);
+        }
+    }
+    out
 }
 
 #[tauri::command]
@@ -672,6 +846,7 @@ fn main() {
             start_gdb_server,
             stop_gdb_server,
             get_gdb_server_status,
+            gdb_server_poll,
             gdb_server_reply,
             get_rust_build_info,
         ])

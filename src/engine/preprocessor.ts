@@ -1,8 +1,10 @@
 import { Diagnostic } from './types';
+import { evalConstExpr } from './nasmExpr';
 
 export interface ExpandedLine {
   text: string;
   sourceLine: number; // 1-based original line in user editor
+  sourceFile?: string;
 }
 
 export interface PreprocessResult {
@@ -11,6 +13,7 @@ export interface PreprocessResult {
   macroCount: number;
   repExpansions: number;
   diagnostics: Diagnostic[];
+  includedFiles: { name: string; line: number }[];
 }
 
 interface MacroDef {
@@ -77,74 +80,11 @@ function stripInlineComment(line: string): string {
 }
 
 function evalPreprocExpr(expr: string, defines: Map<string, string>): number | null {
-  let substituted = expr.trim();
-  // Replace defined identifiers
-  defines.forEach((val, key) => {
-    const re = new RegExp(`\\b${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g');
-    substituted = substituted.replace(re, val);
-  });
-  // Safe arithmetic evaluator for +, -, *, /, %, parentheses, hex/dec literals
-  if (!/^[0-9a-fA-FxX+\-*/%()\s]+$/.test(substituted)) return null;
-  try {
-    const normalized = substituted.replace(/0x[0-9a-fA-F]+/g, (h) => String(parseInt(h, 16)));
-    // Recursive descent minimal parser (no eval/Function)
-    let pos = 0;
-    const skip = () => {
-      while (pos < normalized.length && /\s/.test(normalized[pos])) pos++;
-    };
-    const parseFactor = (): number => {
-      skip();
-      if (normalized[pos] === '+') {
-        pos++;
-        return parseFactor();
-      }
-      if (normalized[pos] === '-') {
-        pos++;
-        return -parseFactor();
-      }
-      if (normalized[pos] === '(') {
-        pos++;
-        const v = parseExpr();
-        skip();
-        if (normalized[pos] === ')') pos++;
-        return v;
-      }
-      const m = normalized.slice(pos).match(/^\d+/);
-      if (!m) return NaN;
-      pos += m[0].length;
-      return parseInt(m[0], 10);
-    };
-    const parseTerm = (): number => {
-      let left = parseFactor();
-      while (true) {
-        skip();
-        const op = normalized[pos];
-        if (op !== '*' && op !== '/' && op !== '%') break;
-        pos++;
-        const right = parseFactor();
-        if (op === '*') left *= right;
-        else if (op === '/') left = right === 0 ? NaN : Math.trunc(left / right);
-        else left = right === 0 ? NaN : left % right;
-      }
-      return left;
-    };
-    const parseExpr = (): number => {
-      let left = parseTerm();
-      while (true) {
-        skip();
-        const op = normalized[pos];
-        if (op !== '+' && op !== '-') break;
-        pos++;
-        const right = parseTerm();
-        left = op === '+' ? left + right : left - right;
-      }
-      return left;
-    };
-    const result = parseExpr();
-    return Number.isFinite(result) ? Math.trunc(result) : null;
-  } catch {
-    return null;
-  }
+  const substituted = substituteDefines(expr.trim(), defines);
+  const res = evalConstExpr(substituted, new Map());
+  if (!res.ok || res.value === null) return null;
+  const num = Number(res.value);
+  return Number.isSafeInteger(num) ? num : Number(BigInt.asIntN(53, res.value));
 }
 
 function substituteDefines(line: string, defines: Map<string, string>): string {
@@ -224,16 +164,25 @@ export function preprocessAssembly(
   const defines = new Map<string, string>();
   const out: ExpandedLine[] = [];
   const includeStack = new Set<string>();
+  const includedFiles: { name: string; line: number }[] = [];
   let localCounter = 0;
   let repExpansions = 0;
 
   const resolveInclude = (rawName: string): { key: string; content: string } | null => {
     if (!includes) return null;
-    const norm = rawName.trim().replace(/^\.\//, '');
+    const norm = rawName.trim().replace(/^\.\//, '').replace(/\\/g, '/');
     if (includes[norm] !== undefined) return { key: norm, content: includes[norm] };
     const lower = norm.toLowerCase();
     for (const [k, v] of Object.entries(includes)) {
-      if (k.trim().replace(/^\.\//, '').toLowerCase() === lower) {
+      if (k.trim().replace(/^\.\//, '').replace(/\\/g, '/').toLowerCase() === lower) {
+        return { key: k, content: v };
+      }
+    }
+    // Basename fallback (e.g. "macros.inc" matches "lib/macros.inc")
+    const base = lower.split('/').pop() ?? lower;
+    for (const [k, v] of Object.entries(includes)) {
+      const kBase = k.trim().replace(/\\/g, '/').toLowerCase().split('/').pop() ?? '';
+      if (kBase === base) {
         return { key: k, content: v };
       }
     }
@@ -241,7 +190,7 @@ export function preprocessAssembly(
   };
 
   const processBlock = (
-    rawLines: { text: string; sourceLine: number }[],
+    rawLines: { text: string; sourceLine: number; sourceFile?: string }[],
     depth: number,
     inRep = false,
   ): boolean => {
@@ -330,9 +279,11 @@ export function preprocessAssembly(
           continue;
         }
         includeStack.add(keyLower);
+        includedFiles.push({ name: found.key, line: sourceLine });
         const incLines = found.content.split(/\r?\n/).map((text) => ({
           text,
           sourceLine,
+          sourceFile: found.key,
         }));
         processBlock(incLines, depth + 1, false);
         includeStack.delete(keyLower);
@@ -513,6 +464,7 @@ export function preprocessAssembly(
       out.push({
         text: substituteDefines(origText, defines),
         sourceLine,
+        sourceFile: rawLines[i].sourceFile,
       });
     }
 
@@ -540,5 +492,6 @@ export function preprocessAssembly(
     macroCount: macros.size,
     repExpansions,
     diagnostics,
+    includedFiles,
   };
 }

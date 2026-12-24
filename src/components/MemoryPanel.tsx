@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Upload,
   Download,
@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Camera,
   X,
+  Wand2,
 } from 'lucide-react';
 import {
   BenchmarkResult,
@@ -36,6 +37,12 @@ import { DecompilerPanel } from './DecompilerPanel';
 import { FuzzerPanel } from './FuzzerPanel';
 import { RemoteGdbPanel } from './RemoteGdbPanel';
 import { BoardPanel } from './BoardPanel';
+import { PipelinePanel } from './PipelinePanel';
+import { ConcurrencyPanel } from './ConcurrencyPanel';
+import { ChallengesPanel } from './ChallengesPanel';
+import { AcademyPanel } from './AcademyPanel';
+import { CallGraphPanel } from './CallGraphPanel';
+import { LinkerMapPanel } from './LinkerMapPanel';
 import { VirtualHardwareBus } from '../engine/peripherals';
 import {
   disassembleX86_64,
@@ -48,6 +55,8 @@ export type InspectorTab =
   | 'disasm'
   | 'encode'
   | 'cfg'
+  | 'callgraph'
+  | 'sections'
   | 'memory'
   | 'stack'
   | 'display'
@@ -61,6 +70,10 @@ export type InspectorTab =
   | 'vfs'
   | 'tests'
   | 'macros'
+  | 'pipe'
+  | 'cores'
+  | 'ctf'
+  | 'learn'
   | 'elf'
   | 'remote';
 
@@ -123,6 +136,9 @@ interface MemoryPanelProps {
   gdbServerRunning: boolean;
   gdbServerClients: number;
   gdbServerLog: string[];
+  currentCode: string;
+  onOpenMacroWizard: () => void;
+  onLoadChallengeCode: (title: string, code: string) => void;
 }
 
 function getHeatBackground(
@@ -211,6 +227,9 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   gdbServerRunning,
   gdbServerClients,
   gdbServerLog,
+  currentCode,
+  onOpenMacroWizard,
+  onLoadChallengeCode,
 }) => {
   const [addrInput, setAddrInput] = useState(formatHex64(memoryAddress, 6));
   const [selectedByteAddr, setSelectedByteAddr] = useState<bigint>(memoryAddress);
@@ -222,6 +241,10 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   const [copiedMacros, setCopiedMacros] = useState(false);
   const [hoveredMnemonic, setHoveredMnemonic] = useState<string | null>(null);
   const [stackAbi, setStackAbi] = useState<'sysv' | 'win64'>('sysv');
+  const prevRspRef = useRef<bigint | null>(null);
+  const prevStackValuesRef = useRef<Map<string, bigint>>(new Map());
+  const [rspDelta, setRspDelta] = useState<bigint>(0n);
+  const [stackAnimTick, setStackAnimTick] = useState(0);
 
   useEffect(() => {
     setAddrInput(formatHex64(memoryAddress, 6));
@@ -514,6 +537,8 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     { id: 'disasm', label: 'Disasm' },
     { id: 'encode', label: 'Encode' },
     { id: 'cfg', label: 'CFG' },
+    { id: 'callgraph', label: 'Calls' },
+    { id: 'sections', label: 'Map/Link' },
     { id: 'memory', label: 'Memory' },
     { id: 'stack', label: 'Stack' },
     { id: 'display', label: 'Display' },
@@ -527,6 +552,10 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
     { id: 'vfs', label: 'VFS' },
     { id: 'tests', label: 'Tests' },
     { id: 'macros', label: 'Macros' },
+    { id: 'pipe', label: 'Pipeline' },
+    { id: 'cores', label: 'Cores' },
+    { id: 'ctf', label: 'CTF' },
+    { id: 'learn', label: 'Academy' },
     { id: 'elf', label: 'ELF64' },
     { id: 'remote', label: 'GDB-R' },
   ];
@@ -556,6 +585,33 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   };
 
   const ROW_H = 23;
+
+  // Track RSP delta & stack slot changes for smooth push/pop/mutation animations
+  useEffect(() => {
+    const curRsp = snapshot.regs.rsp;
+    if (prevRspRef.current !== null && prevRspRef.current !== curRsp) {
+      setRspDelta(curRsp - prevRspRef.current);
+      setStackAnimTick((t) => t + 1);
+    }
+    prevRspRef.current = curRsp;
+  }, [snapshot.regs.rsp, snapshot.instructionsExecuted]);
+
+  const stackDeltaMap = useMemo(() => {
+    const map = new Map<string, 'push' | 'mutated'>();
+    const prev = prevStackValuesRef.current;
+    for (const slot of stackSlots) {
+      const k = slot.addr.toString();
+      if (!prev.has(k) && prev.size > 0 && rspDelta < 0n) {
+        map.set(k, 'push');
+      } else if (prev.has(k) && prev.get(k) !== slot.value) {
+        map.set(k, 'mutated');
+      }
+    }
+    const next = new Map<string, bigint>();
+    for (const slot of stackSlots) next.set(slot.addr.toString(), slot.value);
+    prevStackValuesRef.current = next;
+    return map;
+  }, [stackSlots, rspDelta]);
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
@@ -782,6 +838,23 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
           coveredLines={snapshot.coveredLines}
           branchStats={snapshot.branchStats}
           currentRip={snapshot.regs.rip}
+          onJumpToLine={onJumpToLine}
+        />
+      )}
+
+      {/* Interactive Call Graph Visualizer tab */}
+      {activeTab === 'callgraph' && (
+        <CallGraphPanel
+          program={program}
+          currentLine={activeSourceLine ?? null}
+          onJumpToLine={onJumpToLine}
+        />
+      )}
+
+      {/* Multi-File Linker & ELF Section Map View tab */}
+      {activeTab === 'sections' && (
+        <LinkerMapPanel
+          program={program}
           onJumpToLine={onJumpToLine}
         />
       )}
@@ -1152,7 +1225,26 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
                 Microsoft x64 (Win64)
               </button>
             </div>
-            <div className="flex flex-wrap gap-x-2 text-[10px] text-[var(--text-muted)]">
+            <div className="flex flex-wrap items-center gap-x-2 text-[10px] text-[var(--text-muted)]">
+              {rspDelta !== 0n && (
+                <span
+                  key={`delta-${stackAnimTick}`}
+                  className={`anim-stack-delta inline-flex items-center gap-1 border px-1.5 py-0.5 font-mono text-[9.5px] font-semibold ${
+                    rspDelta < 0n
+                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                      : 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+                  }`}
+                >
+                  <svg width="10" height="10" viewBox="0 0 10 10" className="shrink-0">
+                    {rspDelta < 0n ? (
+                      <path d="M5 1v8M2 6l3 3 3-3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                    ) : (
+                      <path d="M5 9V1M2 4l3-3 3 3" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                    )}
+                  </svg>
+                  {rspDelta < 0n ? `PUSH / ALLOC ${rspDelta.toString()}B` : `POP / FREE +${rspDelta.toString()}B`}
+                </span>
+              )}
               {(stackAbi === 'sysv'
                 ? (['rdi', 'rsi', 'rdx', 'rcx', 'r8', 'r9'] as RegisterName[])
                 : (['rcx', 'rdx', 'r8', 'r9'] as RegisterName[])
@@ -1181,36 +1273,52 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {stackSlots.map((slot) => (
-                    <tr
-                      key={slot.addr.toString()}
-                      className={`border-b border-[var(--border-hairline)]/40 hover:bg-[var(--bg-hover)] ${
-                        slot.tag.includes('RSP') || slot.tag.includes('RBP') || slot.tag.includes('RIP')
-                          ? 'bg-blue-500/10'
-                          : ''
-                      }`}
-                    >
-                      <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-muted)] tabular-nums">
-                        +{slot.offset.toString().padStart(2, '0')}
-                      </td>
-                      <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-secondary)] tabular-nums">
-                        {formatHex64(slot.addr, 12)}
-                      </td>
-                      <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-primary)] tabular-nums">
-                        {formatHex64(slot.value)}
-                      </td>
-                      <td className="whitespace-nowrap py-1 text-[11px]">
-                        {slot.tag && (
-                          <span className="mr-1.5 font-semibold text-blue-400">{slot.tag}</span>
-                        )}
-                        {slot.sym ? (
-                          <span className="text-[var(--syn-label)]">&lt;{slot.sym}&gt;</span>
-                        ) : (
-                          <span className="text-[var(--text-muted)]">{slot.preview}</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {stackSlots.map((slot) => {
+                    const anim = stackDeltaMap.get(slot.addr.toString());
+                    const isRsp = slot.tag.includes('RSP');
+                    return (
+                      <tr
+                        key={`${slot.addr.toString()}-${anim ? stackAnimTick : 0}`}
+                        className={`border-b border-[var(--border-hairline)]/40 transition-colors duration-200 hover:bg-[var(--bg-hover)] ${
+                          anim === 'push' ? 'anim-stack-push' : anim === 'mutated' ? 'anim-stack-mutate' : ''
+                        } ${
+                          isRsp || slot.tag.includes('RBP') || slot.tag.includes('RIP')
+                            ? 'bg-blue-500/10'
+                            : ''
+                        }`}
+                      >
+                        <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-muted)] tabular-nums">
+                          {isRsp && (
+                            <svg
+                              width="10"
+                              height="10"
+                              viewBox="0 0 10 10"
+                              className="anim-rsp-arrow mr-1 inline text-sky-400"
+                            >
+                              <path d="M1 5h7M5 2l3 3-3 3" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+                            </svg>
+                          )}
+                          +{slot.offset.toString().padStart(2, '0')}
+                        </td>
+                        <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-secondary)] tabular-nums">
+                          {formatHex64(slot.addr, 12)}
+                        </td>
+                        <td className="whitespace-nowrap py-1 pr-2 text-[var(--text-primary)] tabular-nums">
+                          {formatHex64(slot.value)}
+                        </td>
+                        <td className="whitespace-nowrap py-1 text-[11px]">
+                          {slot.tag && (
+                            <span className="mr-1.5 font-semibold text-blue-400">{slot.tag}</span>
+                          )}
+                          {slot.sym ? (
+                            <span className="text-[var(--syn-label)]">&lt;{slot.sym}&gt;</span>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">{slot.preview}</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}
@@ -1388,13 +1496,23 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
       {/* Macros tab */}
       {activeTab === 'macros' && (
         <div className="flex flex-1 flex-col overflow-hidden">
-          <div className="flex shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
             <span>Expanded Preprocessor Output</span>
-            <span className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
-              {program?.macroStats
-                ? `${program.macroStats.macros} macro(s) · ${program.macroStats.repExpansions} %rep expansion(s)`
-                : 'No macro stats'}
-            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onOpenMacroWizard}
+                className="inline-flex items-center gap-1 border border-[var(--accent)]/60 bg-[var(--accent)]/15 px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--accent)]/25"
+              >
+                <Wand2 className="h-3 w-3 text-[var(--accent)]" />
+                Macro Wizard
+              </button>
+              <span className="font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                {program?.macroStats
+                  ? `${program.macroStats.macros} macro(s) · ${program.macroStats.repExpansions} %rep expansion(s)`
+                  : 'No macro stats'}
+              </span>
+            </div>
           </div>
           <div className="flex-1 overflow-auto bg-[var(--bg-terminal)] p-2 font-mono text-[11.5px] leading-[19px]">
             {!program?.expandedSource ? (
@@ -1433,6 +1551,31 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
             )}
           </div>
         </div>
+      )}
+
+      {/* CPU Pipeline & Hazard Visualizer tab */}
+      {activeTab === 'pipe' && (
+        <PipelinePanel
+          program={program}
+          liveTrace={liveTrace}
+          onJumpToLine={onJumpToLine}
+        />
+      )}
+
+      {/* Multi-Core & Concurrency Lab tab */}
+      {activeTab === 'cores' && <ConcurrencyPanel />}
+
+      {/* Assembly Challenges & CTF Packs tab */}
+      {activeTab === 'ctf' && (
+        <ChallengesPanel
+          currentCode={currentCode}
+          onLoadChallengeCode={onLoadChallengeCode}
+        />
+      )}
+
+      {/* Interactive NASM Start-to-Pro Academy */}
+      {activeTab === 'learn' && (
+        <AcademyPanel onOpenInEditor={(code) => onLoadChallengeCode('Academy Lab', code)} />
       )}
 
       {/* ELF64 tab */}

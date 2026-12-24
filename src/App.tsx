@@ -22,6 +22,9 @@ import {
   Shield,
   Package,
   Palette,
+  Blocks,
+  Wand2,
+  GraduationCap,
 } from 'lucide-react';
 import {
   AssemblerDialect,
@@ -59,6 +62,8 @@ import { DesktopBuildModal } from './components/DesktopBuildModal';
 import { ReferenceModal } from './components/ReferenceModal';
 import { ProtectionsModal } from './components/ProtectionsModal';
 import { ThemeSettingsModal } from './components/ThemeSettingsModal';
+import { MacroWizardModal } from './components/MacroWizardModal';
+import { VisualStudioModal } from './components/VisualStudioModal';
 import { CommandPalette, PaletteAction } from './components/CommandPalette';
 import {
   CUSTOM_THEME_STORAGE_KEY,
@@ -277,6 +282,8 @@ export default function App() {
   const [showBuildModal, setShowBuildModal] = useState(false);
   const [showProtectionsModal, setShowProtectionsModal] = useState(false);
   const [showThemeModal, setShowThemeModal] = useState(false);
+  const [showMacroWizard, setShowMacroWizard] = useState(false);
+  const [showVisualStudio, setShowVisualStudio] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
   const [heatmapEnabled, setHeatmapEnabled] = useState(true);
   const [heatVersion, setHeatVersion] = useState(0);
@@ -739,37 +746,67 @@ export default function App() {
     return msg;
   }, [desktop]);
 
+  const gdbContextRef = useRef({
+    program,
+    breakpoints,
+    breakpointConditions,
+    syncTraceAndSnapshot,
+  });
+  gdbContextRef.current = {
+    program,
+    breakpoints,
+    breakpointConditions,
+    syncTraceAndSnapshot,
+  };
+
   useEffect(() => {
     if (!desktop.isTauri) return;
     desktop.getGdbServerStatus().then((st) => {
       setGdbServerRunning(st.running);
       setGdbServerClients(st.clients);
     });
+  }, [desktop]);
+
+  useEffect(() => {
+    if (!desktop.isTauri || !gdbServerRunning) return;
     const unsub = desktop.subscribeGdbServerEvents(
       (id, payload) => {
-        const reply = handleGdbServerCommand(
-          payload,
-          emuRef.current!,
-          program,
-          breakpoints,
-          breakpointConditions,
-          (nextBp) => setBreakpoints(nextBp),
-        );
+        const ctx = gdbContextRef.current;
+        let reply = 'E01';
+        try {
+          reply = handleGdbServerCommand(
+            payload,
+            emuRef.current!,
+            ctx.program,
+            ctx.breakpoints,
+            ctx.breakpointConditions,
+            (nextBp) => setBreakpoints(nextBp),
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          reply = payload.startsWith('q') || payload.startsWith('Q') || payload.startsWith('v') ? '' : 'E01';
+          setGdbServerLog((prev) => [...prev.slice(-120), `! Error handling '${payload}': ${msg}`]);
+        }
+        // Reply immediately so slow React state syncs can never cause a GDB timeout
+        desktop.gdbServerReply(id, reply).catch(() => {});
         setGdbServerLog((prev) => [
           ...prev.slice(-120),
           `← ${payload}`,
           `→ ${reply.length > 80 ? reply.slice(0, 80) + '…' : reply}`,
         ]);
-        syncTraceAndSnapshot();
-        desktop.gdbServerReply(id, reply).catch(() => {});
+        ctx.syncTraceAndSnapshot();
       },
       (status, clients) => {
         setGdbServerClients(clients);
         setGdbServerLog((prev) => [...prev.slice(-120), `Client ${status} (active: ${clients})`]);
       },
+      (message) => {
+        setGdbServerLog((prev) => [...prev.slice(-120), message]);
+      },
+      true,
     );
     return unsub;
-  }, [desktop, program, breakpoints, breakpointConditions, syncTraceAndSnapshot]);
+  }, [desktop, gdbServerRunning]);
 
   const handleClearOutput = useCallback(() => {
     setSnapshot((prev) => ({ ...prev, stdout: '', lastError: null, lastFault: null, warnings: [] }));
@@ -1594,6 +1631,8 @@ export default function App() {
       { id: 'view-disasm', label: 'Open Disassembly', category: 'View', onExecute: () => setInspectorTab('disasm') },
       { id: 'view-encode', label: 'Open Encoding Breakdown (REX / ModR/M / SIB)', category: 'View', keywords: 'rex modrm sib opcode vex bytes', onExecute: () => setInspectorTab('encode') },
       { id: 'view-cfg', label: 'Open Control-Flow Graph (CFG)', category: 'View', keywords: 'blocks branches graph', onExecute: () => setInspectorTab('cfg') },
+      { id: 'view-callgraph', label: 'Open Call Graph Visualizer (Recursion & Functions)', category: 'View', keywords: 'call graph recursion scc depth callers callees', onExecute: () => setInspectorTab('callgraph') },
+      { id: 'view-sections', label: 'Open Multi-File Linker & Section Map (readelf / nm)', category: 'View', keywords: 'linker section map text data rodata bss extern global include nm readelf', onExecute: () => setInspectorTab('sections') },
       { id: 'view-memory', label: 'Open Memory Hex & Heatmap', category: 'View', onExecute: () => setInspectorTab('memory') },
       { id: 'view-stack', label: 'Open Stack Frame & ABI Visualizer', category: 'View', keywords: 'sysv win64 shadow', onExecute: () => setInspectorTab('stack') },
       { id: 'view-display', label: 'Open GUI Framebuffer & VGA Text Display', category: 'View', keywords: 'gui screen pixels vga pit keyboard 0x500000 0xb8000', onExecute: () => setInspectorTab('display') },
@@ -1607,6 +1646,12 @@ export default function App() {
       { id: 'view-vfs', label: 'Open Virtual Filesystem (VFS)', category: 'View', keywords: 'open read write brk mmap', onExecute: () => setInspectorTab('vfs') },
       { id: 'view-tests', label: 'Open Inline Test Runner', category: 'View', keywords: 'assert regression pass fail', onExecute: () => setInspectorTab('tests') },
       { id: 'view-macros', label: 'Open Expanded Macro Output', category: 'View', keywords: 'macro rep define preprocessor include', onExecute: () => setInspectorTab('macros') },
+      { id: 'view-pipe', label: 'Open CPU Pipeline & Hazard Visualizer', category: 'View', keywords: 'pipeline if id ex mem wb hazard cpi stall forwarding branch predictor', onExecute: () => setInspectorTab('pipe') },
+      { id: 'view-cores', label: 'Open Multi-Core & Concurrency Lab', category: 'View', keywords: 'threads cores lock xadd cmpxchg mfence race deadlock', onExecute: () => setInspectorTab('cores') },
+      { id: 'view-ctf', label: 'Open Assembly Challenges & CTF Packs (56+)', category: 'View', keywords: 'challenges ctf crackme golf grading badge', onExecute: () => setInspectorTab('ctf') },
+      { id: 'view-academy', label: 'Open NASM Academy (Start to Professional)', category: 'View', keywords: 'academy learn tutorial course chapters binary hex hardware', onExecute: () => setInspectorTab('learn') },
+      { id: 'macro-wizard', label: 'Open Macro Expansion Wizard', category: 'Build', keywords: 'macro wizard template %macro %ifdef %rep', onExecute: () => setShowMacroWizard(true) },
+      { id: 'visual-studio', label: 'Open Visual-to-NASM Studio', category: 'Build', keywords: 'visual builder digital logic gates cpu datapath ir', onExecute: () => setShowVisualStudio(true) },
       { id: 'view-elf', label: 'Open ELF64 Inspector & Disassembler', category: 'View', keywords: 'elf symtab disasm loader', onExecute: () => setInspectorTab('elf') },
       { id: 'view-remote', label: 'Open Remote GDB (TCP / WebSocket)', category: 'View', keywords: 'gdbserver qemu rsp remote tcp websocket', onExecute: () => setInspectorTab('remote') },
       { id: 'protections', label: 'Memory Protections & Fault Simulator (NX / RO / ASLR)', category: 'Memory', keywords: 'nx ro canary aslr fault sigsegv', onExecute: () => setShowProtectionsModal(true) },
@@ -1881,6 +1926,33 @@ export default function App() {
             className="inline-flex h-7 w-7 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Save className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setInspectorTab('learn')}
+            aria-label="NASM Academy"
+            title="NASM Academy: Start to Professional (12 Interactive Chapters)"
+            className="inline-flex h-7 w-7 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+          >
+            <GraduationCap className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowVisualStudio(true)}
+            aria-label="Visual-to-NASM Studio"
+            title="Visual-to-NASM Studio (Logic, ASM, High-Level, CPU)"
+            className="inline-flex h-7 w-7 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+          >
+            <Blocks className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowMacroWizard(true)}
+            aria-label="Macro Expansion Wizard"
+            title="Macro Expansion Wizard"
+            className="inline-flex h-7 w-7 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+          >
+            <Wand2 className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
@@ -2202,6 +2274,9 @@ export default function App() {
               gdbServerRunning={gdbServerRunning}
               gdbServerClients={gdbServerClients}
               gdbServerLog={gdbServerLog}
+              currentCode={activeTab.code}
+              onOpenMacroWizard={() => setShowMacroWizard(true)}
+              onLoadChallengeCode={(title, code) => openTextSourceInTab(title, code)}
             />
           </div>
         </div>
@@ -2352,6 +2427,26 @@ export default function App() {
         onToggleDarkMode={setDarkMode}
         customTheme={customTheme}
         onChangeTheme={setCustomTheme}
+      />
+
+      {/* Interactive NASM Macro Expansion Wizard */}
+      <MacroWizardModal
+        open={showMacroWizard}
+        onClose={() => setShowMacroWizard(false)}
+        onInsert={(macroCode) => {
+          updateActiveTab({ code: `${macroCode}\n${activeTab.code}` });
+          setInspectorTab('macros');
+        }}
+      />
+
+      {/* Visual-to-NASM Studio (Logic, ASM Builder, High-Level, CPU Datapath) */}
+      <VisualStudioModal
+        open={showVisualStudio}
+        onClose={() => setShowVisualStudio(false)}
+        onSendToEditor={(name, asm) => {
+          openTextSourceInTab(name, asm);
+          setInspectorTab('disasm');
+        }}
       />
 
       {/* Keyboard-Driven Command Palette (Ctrl+K / Ctrl+Shift+P) */}

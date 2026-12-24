@@ -1,6 +1,7 @@
 import React, { useMemo, useRef } from 'react';
 import { AssemblerDialect, CpuMode, Diagnostic, GP_REGISTERS, RegisterName } from '../engine/types';
 import { CompletionItem, getCompletions, getSyscallHint } from '../engine/autocomplete';
+import { extractLineMnemonic, getMnemonicSupport, MnemonicSupportInfo } from '../engine/supportMatrix';
 
 interface AsmEditorProps {
   code: string;
@@ -25,22 +26,26 @@ const INSTRUCTIONS = new Set([
   'mov', 'movabs', 'movzx', 'movsx', 'movsxd', 'lea', 'xchg',
   'push', 'pop', 'pushfq', 'popfq', 'add', 'sub', 'inc', 'dec',
   'neg', 'not', 'mul', 'imul', 'div', 'idiv', 'and', 'or', 'xor',
-  'test', 'cmp', 'shl', 'sal', 'shr', 'sar', 'rol', 'ror',
+  'test', 'cmp', 'shl', 'sal', 'shr', 'sar', 'rol', 'ror', 'rcl', 'rcr',
   'jmp', 'je', 'jz', 'jne', 'jnz', 'jl', 'jnge', 'jle', 'jng',
   'jg', 'jnle', 'jge', 'jnl', 'jb', 'jc', 'jnae', 'jbe', 'jna',
   'ja', 'jnbe', 'jae', 'jnc', 'jnb', 'js', 'jns', 'jo', 'jno',
   'jp', 'jpe', 'jnp', 'jpo', 'call', 'ret', 'leave', 'loop',
   'nop', 'hlt', 'int', 'int3', 'syscall', 'cdq', 'cqo', 'cdqe',
-  'cbw', 'cwde', 'cmove', 'cmovne', 'cmovl', 'cmovg', 'cmovb',
-  'cmova', 'sete', 'setne', 'setl', 'setg', 'setb', 'seta',
+  'cbw', 'cwde', 'cmove', 'cmovz', 'cmovne', 'cmovnz', 'cmovl', 'cmovnge',
+  'cmovle', 'cmovng', 'cmovg', 'cmovnle', 'cmovge', 'cmovnl', 'cmovb',
+  'cmovnae', 'cmovc', 'cmovbe', 'cmovna', 'cmova', 'cmovnbe', 'cmovae',
+  'cmovnb', 'cmovnc', 'cmovs', 'cmovns', 'cmovo', 'cmovno', 'cmovp',
+  'cmovpe', 'cmovnp', 'cmovpo', 'sete', 'setne', 'setl', 'setg', 'setb', 'seta',
   'movq', 'movl', 'movw', 'movb', 'addq', 'addl', 'subq', 'subl',
   'xorq', 'xorl', 'orq', 'andq', 'cmpq', 'cmpl', 'cmpb', 'leaq',
   'pushq', 'popq', 'incq', 'decq', 'imulq', 'shlq', 'shrq', 'sarq',
   'rep', 'repe', 'repz', 'repne', 'repnz', 'cld', 'std',
   'movsb', 'movsw', 'movsd', 'movsq', 'stosb', 'stosw', 'stosd', 'stosq',
-  'cmpsb', 'scasb', 'bswap', 'popcnt', 'cmpxchg',
+  'cmpsb', 'scasb', 'bswap', 'popcnt', 'tzcnt', 'lzcnt', 'cmpxchg',
   'movaps', 'movups', 'movdqa', 'movdqu', 'addps', 'subps', 'mulps', 'divps',
   'addsd', 'subsd', 'mulsd', 'divsd', 'pxor', 'xorps', 'por', 'pand',
+  'paddd', 'psubd', 'pcmpeqd',
   'movss', 'addss', 'subss', 'mulss', 'divss', 'comiss', 'ucomiss', 'comisd', 'ucomisd',
   'cmpps', 'shufps', 'sqrtps', 'sqrtsd', 'cvtsi2sd', 'cvttsd2si',
   'vmovaps', 'vaddps', 'vsubps', 'vmulps', 'vdivps', 'vpxor', 'vxorps',
@@ -270,6 +275,19 @@ export const AsmEditor: React.FC<AsmEditorProps> = ({
   const [acRange, setAcRange] = React.useState<{ start: number; end: number }>({ start: 0, end: 0 });
 
   const lines = useMemo(() => code.split('\n'), [code]);
+
+  const lineSupport = useMemo(() => {
+    const map = new Map<number, MnemonicSupportInfo>();
+    for (let i = 0; i < lines.length; i++) {
+      const mn = extractLineMnemonic(lines[i], dialect);
+      if (!mn) continue;
+      const info = getMnemonicSupport(mn, dialect);
+      if (info.status === 'emulated' || info.status === 'native-only') {
+        map.set(i + 1, info);
+      }
+    }
+    return map;
+  }, [lines, dialect]);
   const coveredSet = useMemo(() => new Set(coveredLines ?? []), [coveredLines]);
   const syscallHint = useMemo(() => getSyscallHint(code, cursorLine, cpuMode), [code, cursorLine, cpuMode]);
 
@@ -523,6 +541,8 @@ export const AsmEditor: React.FC<AsmEditorProps> = ({
           const isCur = currentLine === lineNo;
           const isCovered = coveredSet.has(lineNo);
           const diag = errorLines.get(lineNo);
+          const sup = lineSupport.get(lineNo);
+          const supHint = sup ? ` · ${sup.mnemonic.toUpperCase()}: ${sup.status}` : '';
           return (
             <button
               key={lineNo}
@@ -530,12 +550,12 @@ export const AsmEditor: React.FC<AsmEditorProps> = ({
               onClick={() => onToggleBreakpoint(lineNo)}
               title={
                 diag
-                  ? `${diag.severity.toUpperCase()}: ${diag.message} (click to toggle breakpoint)`
+                  ? `${diag.severity.toUpperCase()}: ${diag.message}${supHint} (click to toggle breakpoint)`
                   : bpCond
-                    ? `Conditional breakpoint: ${bpCond} (edit in Watch tab)`
+                    ? `Conditional breakpoint: ${bpCond}${supHint} (edit in Watch tab)`
                     : isCovered
-                      ? `Line ${lineNo} executed (click to toggle breakpoint · Ctrl+F10 run to cursor)`
-                      : `Toggle breakpoint on line ${lineNo} · Ctrl+Click symbol to jump · F2 rename`
+                      ? `Line ${lineNo} executed${supHint} (click to toggle breakpoint · Ctrl+F10 run to cursor)`
+                      : `Line ${lineNo}${supHint} · Click to toggle breakpoint · F2 rename`
               }
               className={`group flex h-[20px] w-full items-center justify-end gap-1 pr-2 text-right transition-colors hover:bg-[var(--bg-hover)] ${
                 isCovered && !isCur ? 'border-l-2 border-l-emerald-500/70' : 'border-l-2 border-l-transparent'
@@ -564,6 +584,11 @@ export const AsmEditor: React.FC<AsmEditorProps> = ({
                   <span className="text-[10px] leading-none text-[var(--state-ok)]" aria-label="Current instruction">
                     ▸
                   </span>
+                ) : sup?.status === 'native-only' ? (
+                  <span
+                    className="h-1.5 w-1.5 rounded-full bg-amber-400/80"
+                    aria-label="Native-only instruction"
+                  />
                 ) : (
                   <span className="h-1.5 w-1.5 rounded-full bg-red-500/0 transition-colors group-hover:bg-red-500/40" />
                 )}
@@ -603,6 +628,11 @@ export const AsmEditor: React.FC<AsmEditorProps> = ({
                 }`}
               >
                 {highlightLine(line, dialect, activeWord)}
+                {lineSupport.get(lineNo)?.status === 'native-only' && (
+                  <span className="ml-3 font-mono text-[10px] text-amber-400/85 select-none">
+                    [native-only]
+                  </span>
+                )}
                 {ghostAnnotation && ghostAnnotation.line === lineNo && (
                   <span className="ml-4 font-mono italic text-[11px] text-emerald-400/75 select-none">
                     ; {ghostAnnotation.text}

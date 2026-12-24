@@ -5,11 +5,20 @@ import {
   CpuMode,
   Diagnostic,
   EncodingBreakdown,
+  LinkerInfo,
+  LinkerSymbol,
   Operand,
+  SectionMapEntry,
 } from './types';
 import { buildElf64Binary } from './elf';
 import { preprocessAssembly } from './preprocessor';
 import { encodeInstruction } from './encoder';
+import {
+  evalConstExpr,
+  parseMemAddressAst,
+  parseNasmExprAst,
+  parseNasmLiteral,
+} from './nasmExpr';
 
 export const TEXT_BASE = 0x401000n;
 export const DATA_BASE = 0x402000n;
@@ -57,23 +66,24 @@ const STRING_MNEMONICS = new Set([
   'lodsb', 'lodsw', 'lodsd', 'lodsq', 'cmpsb', 'scasb',
 ]);
 
-const BASE_MNEMONICS = new Set([
+export const BASE_MNEMONICS = new Set([
   'mov', 'movabs', 'movzx', 'movsx', 'movsxd', 'lea', 'xchg',
   'push', 'pop', 'pushfq', 'popfq',
   'add', 'sub', 'inc', 'dec', 'neg', 'not', 'mul', 'imul', 'div', 'idiv',
   'and', 'or', 'xor', 'test', 'cmp',
-  'shl', 'sal', 'shr', 'sar',
+  'shl', 'sal', 'shr', 'sar', 'rol', 'ror', 'rcl', 'rcr',
   'jmp', 'call', 'ret', 'leave', 'loop',
   'nop', 'hlt', 'int', 'int3', 'syscall', 'cli', 'sti', 'in', 'out',
   'cdq', 'cqo', 'cdqe',
   'cld', 'std',
   'movsb', 'movsw', 'movsd', 'movsq', 'stosb', 'stosw', 'stosd', 'stosq',
   'lodsb', 'lodsw', 'lodsd', 'lodsq', 'cmpsb', 'scasb',
-  'bswap', 'popcnt', 'cmpxchg',
+  'bswap', 'popcnt', 'tzcnt', 'lzcnt', 'cmpxchg',
   'movaps', 'movups', 'movdqa', 'movdqu', 'movq',
   'addps', 'subps', 'mulps', 'divps',
   'addsd', 'subsd', 'mulsd', 'divsd',
   'pxor', 'xorps', 'por', 'pand',
+  'paddd', 'psubd', 'pcmpeqd',
   'movss', 'addss', 'subss', 'mulss', 'divss',
   'comiss', 'ucomiss', 'comisd', 'ucomisd',
   'cmpps', 'shufps', 'sqrtps', 'sqrtsd', 'cvtsi2sd', 'cvttsd2si',
@@ -95,12 +105,13 @@ const ONE_OPERAND_MNEMONICS = new Set([
 const TWO_OPERAND_MNEMONICS = new Set([
   'mov', 'movabs', 'movzx', 'movsx', 'movsxd', 'lea', 'xchg',
   'add', 'sub', 'and', 'or', 'xor', 'test', 'cmp',
-  'shl', 'sal', 'shr', 'sar',
-  'popcnt', 'cmpxchg',
+  'shl', 'sal', 'shr', 'sar', 'rol', 'ror', 'rcl', 'rcr',
+  'popcnt', 'tzcnt', 'lzcnt', 'cmpxchg',
   'movaps', 'movups', 'movdqa', 'movdqu', 'movq',
   'addps', 'subps', 'mulps', 'divps',
   'addsd', 'subsd', 'mulsd', 'divsd',
   'pxor', 'xorps', 'por', 'pand',
+  'paddd', 'psubd', 'pcmpeqd',
   'movss', 'addss', 'subss', 'mulss', 'divss',
   'comiss', 'ucomiss', 'comisd', 'ucomisd',
   'sqrtps', 'sqrtsd', 'cvtsi2sd', 'cvttsd2si',
@@ -113,17 +124,17 @@ const THREE_OPERAND_MNEMONICS = new Set([
 
 const MUTATES_DST_ONLY = new Set([
   'mov', 'movabs', 'movzx', 'movsx', 'movsxd', 'lea', 'xchg',
-  'add', 'sub', 'and', 'or', 'xor', 'shl', 'sal', 'shr', 'sar',
-  'pop', 'inc', 'dec', 'neg', 'not', 'bswap', 'popcnt', 'cmpxchg',
+  'add', 'sub', 'and', 'or', 'xor', 'shl', 'sal', 'shr', 'sar', 'rol', 'ror', 'rcl', 'rcr',
+  'pop', 'inc', 'dec', 'neg', 'not', 'bswap', 'popcnt', 'tzcnt', 'lzcnt', 'cmpxchg',
   'movaps', 'movups', 'movdqa', 'movdqu', 'addps', 'subps', 'mulps', 'divps',
-  'addsd', 'subsd', 'mulsd', 'divsd', 'pxor', 'xorps', 'por', 'pand',
+  'addsd', 'subsd', 'mulsd', 'divsd', 'pxor', 'xorps', 'por', 'pand', 'paddd', 'psubd', 'pcmpeqd',
   'movss', 'addss', 'subss', 'mulss', 'divss', 'sqrtps', 'sqrtsd', 'in',
   'cvtsi2sd', 'cvttsd2si', 'vmovaps', 'vaddps', 'vsubps', 'vmulps', 'vdivps', 'vpxor', 'vxorps',
 ]);
 
 const NO_MEM_TO_MEM = new Set([
   'mov', 'add', 'sub', 'and', 'or', 'xor', 'cmp', 'test', 'xchg', 'cmpxchg',
-  'movzx', 'movsx', 'movsxd',
+  'movzx', 'movsx', 'movsxd', 'popcnt', 'tzcnt', 'lzcnt',
 ]);
 
 function isValidMnemonic(m: string): boolean {
@@ -246,43 +257,29 @@ function validateOperandSyntax(
   } else {
     const stripped = raw.replace(/^(byte|word|dword|qword|xmmword|ymmword|yword)\s+(?:ptr\s+)?/i, '').trim();
     if (stripped.startsWith('[') && stripped.endsWith(']')) {
-      const inner = stripped.slice(1, -1).replace(/^rel\s+/i, '').trim();
-      if (!inner) {
-        diagnostics.push({ line: lineNo, severity: 'error', message: `Empty memory operand "[]".` });
+      const memAst = parseMemAddressAst(stripped, new Map(), { allowUnresolved: true, dollar: 0n, sectionBase: 0n });
+      if (!memAst.ok) {
+        diagnostics.push({
+          line: lineNo,
+          severity: 'error',
+          message: memAst.error ?? `Invalid memory operand "${raw}".`,
+        });
         ok = false;
-      } else {
-        const scaleMatches = inner.matchAll(/\*\s*([^\s+\-]+)/g);
-        for (const m of scaleMatches) {
-          const val = parseIntLiteral(m[1]);
-          if (val !== null && ![1n, 2n, 4n, 8n].includes(val)) {
-            diagnostics.push({
-              line: lineNo,
-              severity: 'error',
-              message: `Invalid memory index scale "*${m[1]}". x86-64 only allows 1, 2, 4, or 8.`,
-            });
-            ok = false;
-          }
-        }
       }
-    } else if (/^\d/.test(stripped) && parseIntLiteral(stripped) === null) {
-      diagnostics.push({
-        line: lineNo,
-        severity: 'error',
-        message: `Invalid numeric literal "${stripped}".`,
-      });
-      ok = false;
-    } else if (
-      !/^offset\s+/i.test(stripped) &&
-      !REG_ALIASES.has(stripped.toLowerCase()) &&
-      parseIntLiteral(stripped) === null &&
-      !/^[._@$a-zA-Z][._@$a-zA-Z0-9\s+\-*()]*$/.test(stripped)
-    ) {
-      diagnostics.push({
-        line: lineNo,
-        severity: 'error',
-        message: `Invalid operand syntax "${raw}".`,
-      });
-      ok = false;
+    } else if (/^offset\s+/i.test(stripped) || REG_ALIASES.has(stripped.toLowerCase())) {
+      // valid offset or register
+    } else if (parseIntLiteral(stripped) !== null) {
+      // valid standalone literal
+    } else {
+      const exprAst = parseNasmExprAst(stripped);
+      if (!exprAst.ast) {
+        diagnostics.push({
+          line: lineNo,
+          severity: 'error',
+          message: exprAst.error ?? `Invalid operand syntax "${raw}".`,
+        });
+        ok = false;
+      }
     }
   }
   return ok;
@@ -477,69 +474,32 @@ function decodeEscapedString(s: string): number[] {
 }
 
 function parseIntLiteral(token: string): bigint | null {
-  const t = token.trim().replace(/_/g, '');
-  if (/^-?0x[0-9a-f]+$/i.test(t)) return BigInt(t);
-  if (/^-?[0-9a-f]+h$/i.test(t)) {
-    const neg = t.startsWith('-');
-    const body = t.replace(/^-/, '').slice(0, -1);
-    return neg ? -BigInt('0x' + body) : BigInt('0x' + body);
-  }
-  if (/^-?0b[01]+$/i.test(t)) return BigInt(t);
-  if (/^-?[01]+b$/i.test(t)) {
-    const neg = t.startsWith('-');
-    const body = t.replace(/^-/, '').slice(0, -1);
-    return neg ? -BigInt('0b' + body) : BigInt('0b' + body);
-  }
-  if (/^-?\d+$/.test(t)) return BigInt(t);
-  if (/^'.'$/.test(t)) return BigInt(t.charCodeAt(1));
-  return null;
+  return parseNasmLiteral(token);
 }
 
 function evalSimpleExpr(
   expr: string,
   symbols: Map<string, bigint>,
   dollarValue?: bigint,
+  sectionBaseValue?: bigint,
+  scope?: string,
 ): bigint | null {
-  const trimmed = expr.trim();
-  if (!trimmed) return null;
+  const res = evalConstExpr(expr, symbols, {
+    dollar: dollarValue,
+    sectionBase: sectionBaseValue,
+    scope,
+  });
+  return res.ok ? res.value : null;
+}
 
-  // Tokenize +, -, *
-  const tokens: string[] = [];
-  let buf = '';
-  for (let i = 0; i < trimmed.length; i++) {
-    const c = trimmed[i];
-    if ((c === '+' || c === '-' || c === '*') && buf.trim() !== '') {
-      tokens.push(buf.trim());
-      tokens.push(c);
-      buf = '';
-    } else {
-      buf += c;
-    }
-  }
-  if (buf.trim() !== '') tokens.push(buf.trim());
-
-  const valOf = (tok: string): bigint | null => {
-    if (tok === '$') return dollarValue ?? null;
-    const num = parseIntLiteral(tok);
-    if (num !== null) return num;
-    if (symbols.has(tok)) return symbols.get(tok)!;
-    return null;
-  };
-
-  if (tokens.length === 0) return null;
-  let acc = valOf(tokens[0]);
-  if (acc === null) return null;
-
-  for (let i = 1; i + 1 < tokens.length; i += 2) {
-    const op = tokens[i];
-    const rhs = valOf(tokens[i + 1]);
-    if (rhs === null) return null;
-    if (op === '+') acc += rhs;
-    else if (op === '-') acc -= rhs;
-    else if (op === '*') acc *= rhs;
-    else return null;
-  }
-  return acc;
+interface DataPatchFixup {
+  byteOffset: number;
+  unitSize: 1 | 2 | 4 | 8;
+  expr: string;
+  dollar: bigint;
+  sectionBase: bigint;
+  scope: string;
+  lineNo: number;
 }
 
 function parseDataItems(
@@ -548,6 +508,13 @@ function parseDataItems(
   symbols: Map<string, bigint>,
   lineNo: number,
   diagnostics: Diagnostic[],
+  opts?: {
+    baseOffset?: number;
+    dollar?: bigint;
+    sectionBase?: bigint;
+    scope?: string;
+    fixups?: DataPatchFixup[];
+  },
 ): number[] {
   const bytes: number[] = [];
   const { ops: parts, hasEmpty } = splitOperandsStrict(rawArgs);
@@ -555,12 +522,30 @@ function parseDataItems(
     diagnostics.push({ line: lineNo, severity: 'error', message: `Invalid data definition: empty item in "${rawArgs}".` });
     return bytes;
   }
+  const baseOffset = opts?.baseOffset ?? 0;
   for (const part of parts) {
-    if ((part.startsWith('"') && part.endsWith('"') && part.length >= 2) || (part.startsWith("'") && part.endsWith("'") && part.length >= 2)) {
-      const inner = part.slice(1, -1);
-      bytes.push(...decodeEscapedString(inner));
+    const isDoubleStr = part.startsWith('"') && part.endsWith('"') && part.length >= 2;
+    const isSingleStr = part.startsWith("'") && part.endsWith("'") && part.length >= 2;
+    // In db/dw/dd/dq: multi-char strings emit raw bytes for db, or packed integer when used inside an expression for larger units
+    if ((isDoubleStr || isSingleStr) && unitSize === 1) {
+      bytes.push(...decodeEscapedString(part.slice(1, -1)));
+    } else if ((isDoubleStr || isSingleStr) && unitSize > 1 && part.slice(1, -1).length > unitSize) {
+      bytes.push(...decodeEscapedString(part.slice(1, -1)));
     } else if (part.startsWith('"') || part.startsWith("'")) {
-      diagnostics.push({ line: lineNo, severity: 'error', message: `Unclosed string literal in data definition: ${part}` });
+      if (!(isDoubleStr || isSingleStr)) {
+        diagnostics.push({ line: lineNo, severity: 'error', message: `Unclosed string literal in data definition: ${part}` });
+        continue;
+      }
+      const val = evalSimpleExpr(part, symbols, opts?.dollar, opts?.sectionBase, opts?.scope);
+      if (val !== null) {
+        let tmp = BigInt.asUintN(unitSize * 8, val);
+        for (let b = 0; b < unitSize; b++) {
+          bytes.push(Number(tmp & 0xffn));
+          tmp >>= 8n;
+        }
+      } else {
+        bytes.push(...decodeEscapedString(part.slice(1, -1)));
+      }
     } else if (/^-?\d+\.\d+$/.test(part) && (unitSize === 4 || unitSize === 8)) {
       const f = parseFloat(part);
       const buf = new ArrayBuffer(unitSize);
@@ -569,15 +554,36 @@ function parseDataItems(
       else view.setFloat64(0, f, true);
       for (let b = 0; b < unitSize; b++) bytes.push(view.getUint8(b));
     } else {
-      const val = evalSimpleExpr(part, symbols);
-      if (val === null) {
-        diagnostics.push({ line: lineNo, severity: 'error', message: `Undefined symbol or invalid expression in data directive: "${part}".` });
-        continue;
-      }
-      let tmp = BigInt.asUintN(unitSize * 8, val);
-      for (let b = 0; b < unitSize; b++) {
-        bytes.push(Number(tmp & 0xffn));
-        tmp >>= 8n;
+      const curDollar = opts?.dollar !== undefined ? opts.dollar + BigInt(bytes.length) : undefined;
+      const res = evalConstExpr(part, symbols, {
+        dollar: curDollar,
+        sectionBase: opts?.sectionBase,
+        scope: opts?.scope,
+      });
+      if (res.ok && res.value !== null) {
+        let tmp = BigInt.asUintN(unitSize * 8, res.value);
+        for (let b = 0; b < unitSize; b++) {
+          bytes.push(Number(tmp & 0xffn));
+          tmp >>= 8n;
+        }
+      } else if (opts?.fixups && res.unresolvedSymbols.length > 0) {
+        // Defer forward reference until Pass 2 populates all labels
+        opts.fixups.push({
+          byteOffset: baseOffset + bytes.length,
+          unitSize,
+          expr: part,
+          dollar: curDollar ?? 0n,
+          sectionBase: opts.sectionBase ?? 0n,
+          scope: opts.scope ?? '',
+          lineNo,
+        });
+        for (let b = 0; b < unitSize; b++) bytes.push(0);
+      } else {
+        diagnostics.push({
+          line: lineNo,
+          severity: 'error',
+          message: res.error ?? `Undefined symbol or invalid expression in data directive: "${part}".`,
+        });
       }
     }
   }
@@ -660,89 +666,18 @@ function parseIntelOperand(raw: string, symbols: Map<string, bigint>): Operand {
     return { kind: 'label', label: lbl, size: 64 };
   }
 
-  // Memory expression [...]
+  // Memory expression [...] decomposed via AST-based runtime address parser
   if (s.startsWith('[') && s.endsWith(']')) {
-    let inner = s.slice(1, -1).trim();
-    let ripRelative = false;
-    if (/^rel\s+/i.test(inner)) {
-      ripRelative = true;
-      inner = inner.replace(/^rel\s+/i, '').trim();
-    }
-
-    // Split signed terms inside brackets
-    const terms: { sign: bigint; term: string }[] = [];
-    let cur = '';
-    let sign = 1n;
-    for (let i = 0; i < inner.length; i++) {
-      const ch = inner[i];
-      if ((ch === '+' || ch === '-') && cur.trim() !== '') {
-        terms.push({ sign, term: cur.trim() });
-        sign = ch === '-' ? -1n : 1n;
-        cur = '';
-      } else if (ch === '-' && cur.trim() === '') {
-        sign = -sign;
-      } else {
-        cur += ch;
-      }
-    }
-    if (cur.trim() !== '') terms.push({ sign, term: cur.trim() });
-
-    let base: string | undefined;
-    let index: string | undefined;
-    let scale = 1;
-    let disp = 0n;
-    let memLabel: string | undefined;
-
-    for (const { sign: tSign, term } of terms) {
-      if (term.includes('*')) {
-        const [a, b] = term.split('*').map((p) => p.trim());
-        const aLow = a.toLowerCase();
-        const bLow = b.toLowerCase();
-        if (REG_ALIASES.has(aLow)) {
-          index = aLow;
-          scale = Number(parseIntLiteral(b) ?? 1n);
-        } else if (REG_ALIASES.has(bLow)) {
-          index = bLow;
-          scale = Number(parseIntLiteral(a) ?? 1n);
-        } else {
-          const val = evalSimpleExpr(term, symbols);
-          if (val !== null) disp += tSign * val;
-        }
-      } else if (REG_ALIASES.has(term.toLowerCase())) {
-        const r = term.toLowerCase();
-        if (r === 'rip') {
-          ripRelative = true;
-        } else if (!base) {
-          base = r;
-        } else if (!index) {
-          index = r;
-          scale = 1;
-        }
-      } else {
-        const num = parseIntLiteral(term);
-        if (num !== null) {
-          disp += tSign * num;
-        } else if (symbols.has(term)) {
-          if (!memLabel) {
-            memLabel = term;
-          } else {
-            disp += tSign * symbols.get(term)!;
-          }
-        } else {
-          memLabel = memLabel ? memLabel : term;
-        }
-      }
-    }
-
+    const parsedMem = parseMemAddressAst(s, symbols, { allowUnresolved: true });
     return {
       kind: 'mem',
       size: explicitSize,
-      base,
-      index,
-      scale,
-      disp,
-      memLabel,
-      ripRelative,
+      base: parsedMem.base,
+      index: parsedMem.index,
+      scale: parsedMem.scale,
+      disp: parsedMem.disp,
+      memLabel: parsedMem.memLabel,
+      ripRelative: parsedMem.ripRelative,
     };
   }
 
@@ -752,13 +687,19 @@ function parseIntelOperand(raw: string, symbols: Map<string, bigint>): Operand {
     return { kind: 'reg', reg: lower, size: explicitSize ?? getRegSize(lower) };
   }
 
-  // Immediate numeric literal?
+  // Immediate numeric or character literal?
   const imm = parseIntLiteral(s);
   if (imm !== null) {
     return { kind: 'imm', imm, size: explicitSize };
   }
 
-  // Constant symbol or label?
+  // Compile-time constant expression without symbols? Evaluate immediately!
+  const constCheck = evalConstExpr(s, symbols);
+  if (constCheck.ok && constCheck.value !== null && !symbols.has(s)) {
+    return { kind: 'imm', imm: constCheck.value, size: explicitSize };
+  }
+
+  // Constant symbol, local label, or deferred expression (resolved in Pass 3)
   return { kind: 'label', label: s, size: explicitSize };
 }
 
@@ -772,7 +713,7 @@ function normalizeAttMnemonic(mnemonic: string, operands: Operand[]): { mnemonic
   const sizedStems = [
     'mov', 'add', 'sub', 'xor', 'or', 'and', 'cmp', 'test', 'lea',
     'push', 'pop', 'inc', 'dec', 'neg', 'not', 'imul', 'mul', 'idiv', 'div',
-    'shl', 'shr', 'sar', 'sal', 'xchg',
+    'shl', 'shr', 'sar', 'sal', 'rol', 'ror', 'rcl', 'rcr', 'tzcnt', 'lzcnt', 'popcnt', 'xchg',
   ];
   if (sizedStems.includes(stem) && ['b', 'w', 'l', 'q'].includes(suffix)) {
     const sz: 8 | 16 | 32 | 64 = suffix === 'b' ? 8 : suffix === 'w' ? 16 : suffix === 'l' ? 32 : 64;
@@ -906,6 +847,8 @@ function encodeApproxBytes(mnemonic: string, operands: Operand[]): Uint8Array {
   if (m === 'scasb') return new Uint8Array([0xae]);
   if (m === 'bswap') return new Uint8Array([0x48, 0x0f, 0xc8 + (regCode(d?.reg) & 7)]);
   if (m === 'popcnt') return new Uint8Array([0xf3, 0x48, 0x0f, 0xb8, 0xc0]);
+  if (m === 'tzcnt') return new Uint8Array([0xf3, 0x48, 0x0f, 0xbc, 0xc0]);
+  if (m === 'lzcnt') return new Uint8Array([0xf3, 0x48, 0x0f, 0xbd, 0xc0]);
   if (m === 'cmpxchg') return new Uint8Array([0x48, 0x0f, 0xb1, 0xc0]);
   if (m === 'movaps') return new Uint8Array([0x0f, 0x28, 0xc0]);
   if (m === 'movups') return new Uint8Array([0x0f, 0x10, 0xc0]);
@@ -925,6 +868,9 @@ function encodeApproxBytes(mnemonic: string, operands: Operand[]): Uint8Array {
   if (m === 'xorps') return new Uint8Array([0x0f, 0x57, 0xc0]);
   if (m === 'por') return new Uint8Array([0x66, 0x0f, 0xeb, 0xc0]);
   if (m === 'pand') return new Uint8Array([0x66, 0x0f, 0xdb, 0xc0]);
+  if (m === 'paddd') return new Uint8Array([0x66, 0x0f, 0xfe, 0xc0]);
+  if (m === 'psubd') return new Uint8Array([0x66, 0x0f, 0xfa, 0xc0]);
+  if (m === 'pcmpeqd') return new Uint8Array([0x66, 0x0f, 0x76, 0xc0]);
   if (m === 'movss') return new Uint8Array([0xf3, 0x0f, 0x10, 0xc0]);
   if (m === 'addss') return new Uint8Array([0xf3, 0x0f, 0x58, 0xc0]);
   if (m === 'subss') return new Uint8Array([0xf3, 0x0f, 0x5c, 0xc0]);
@@ -954,6 +900,7 @@ interface ParsedSourceLine {
   section: 'text' | 'data' | 'rodata' | 'bss';
   label?: string;
   content: string;
+  sourceFile?: string;
 }
 
 export function assembleSingleLine(
@@ -999,6 +946,13 @@ export function assembleProgram(
   const constSymbols = new Set<string>();
   const definedLabels = new Set<string>();
   const dataBytesArr: number[] = [];
+  const dataFixups: DataPatchFixup[] = [];
+  const deferredEqus: { name: string; expr: string; dollar: bigint; sectionBase: bigint; scope: string; lineNo: number }[] = [];
+  const globalsSet = new Set<string>();
+  const externsSet = new Set<string>();
+  const symbolMeta = new Map<string, { section: 'text' | 'rodata' | 'data' | 'bss' | 'abs'; lineNo: number; sourceFile?: string }>();
+  const linkedFiles: { name: string; line: number; via: 'include' | 'extern' }[] = [];
+  let rodataSize = 0;
   let bssOffset = 0;
   let globalEntry = '_start';
   let hasExplicitEntry = false;
@@ -1009,10 +963,91 @@ export function assembleProgram(
 
   const pre = preprocessAssembly(source, includes);
   diagnostics.push(...pre.diagnostics);
-  const rawLines = pre.lines;
-  const parsedLines: ParsedSourceLine[] = [];
+  for (const inc of pre.includedFiles) {
+    linkedFiles.push({ name: inc.name, line: inc.line, via: 'include' });
+  }
+  const rawLines = [...pre.lines];
+  const parsedLines: (ParsedSourceLine & { sourceFile?: string })[] = [];
 
-  // Pass 1: Collect sections, data/bss allocations, equ constants, and labels
+  // Multi-file extern auto-linker: scan declared extern symbols and pull matching workspace tabs
+  const alreadyLinkedTabs = new Set<string>(pre.includedFiles.map((f) => f.name.toLowerCase()));
+  if (includes) {
+    const scanDeclaredExterns = (lines: { text: string }[]): string[] => {
+      const found: string[] = [];
+      for (const l of lines) {
+        const clean = stripComment(l.text, dialect).trim();
+        const extMatch = clean.match(/^(?:extern|\.extern)\s+(.+)$/i);
+        if (extMatch) {
+          for (const part of extMatch[1].split(',')) {
+            const sym = part.trim().split(/\s+/)[0];
+            if (sym && /^[._a-zA-Z][._a-zA-Z0-9]*$/.test(sym)) found.push(sym);
+          }
+        }
+      }
+      return found;
+    };
+    const isLocallyDefined = (lines: { text: string }[], sym: string): boolean => {
+      const reLabel = new RegExp(`^\\s*${sym.replace(/\./g, '\\.')}\\s*:`, 'i');
+      const reEqu = new RegExp(`^\\s*${sym.replace(/\./g, '\\.')}\\s+(?:equ|db|dw|dd|dq|resb|resw|resd|resq)\\b`, 'i');
+      return lines.some((l) => {
+        const clean = stripComment(l.text, dialect).trim();
+        return reLabel.test(clean) || reEqu.test(clean);
+      });
+    };
+    const definesSymbolInTab = (code: string, sym: string): boolean => {
+      const escaped = sym.replace(/\./g, '\\.');
+      const reDef = new RegExp(`^\\s*${escaped}\\s*(?::|(?:equ|db|dw|dd|dq|resb|resw|resd|resq)\\b)`, 'im');
+      return reDef.test(code);
+    };
+
+    const queue = scanDeclaredExterns(rawLines);
+    const seenExterns = new Set<string>();
+    while (queue.length > 0) {
+      const sym = queue.shift()!;
+      if (seenExterns.has(sym)) continue;
+      seenExterns.add(sym);
+      if (isLocallyDefined(rawLines, sym)) continue;
+      for (const [tabName, tabCode] of Object.entries(includes)) {
+        if (alreadyLinkedTabs.has(tabName.toLowerCase())) continue;
+        // Skip the active source itself if passed inside includes map
+        if (tabCode === source) continue;
+        if (definesSymbolInTab(tabCode, sym)) {
+          alreadyLinkedTabs.add(tabName.toLowerCase());
+          linkedFiles.push({ name: tabName, line: 1, via: 'extern' });
+          const incPre = preprocessAssembly(tabCode, includes);
+          diagnostics.push(...incPre.diagnostics.map((d) => ({ ...d, message: `[${tabName}] ${d.message}` })));
+          // Force text section reset before appended object file
+          rawLines.push({ text: 'section .text', sourceLine: 1, sourceFile: tabName });
+          for (const il of incPre.lines) {
+            rawLines.push({ ...il, sourceFile: il.sourceFile ?? tabName });
+          }
+          for (const nestedExt of scanDeclaredExterns(incPre.lines)) {
+            if (!seenExterns.has(nestedExt)) queue.push(nestedExt);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  const getSectionBase = () => {
+    const activeDataBase = orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE;
+    return currentSection === 'text'
+      ? (orgBase ?? TEXT_BASE)
+      : currentSection === 'bss'
+        ? BSS_BASE
+        : activeDataBase;
+  };
+  const getSectionAddr = () => {
+    const activeDataBase = orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE;
+    return currentSection === 'text'
+      ? (orgBase ?? TEXT_BASE)
+      : currentSection === 'bss'
+        ? BSS_BASE + BigInt(bssOffset)
+        : activeDataBase + BigInt(dataBytesArr.length);
+  };
+
+  // Pass 1: Collect sections, data/bss allocations, equ constants, times directives, and labels
   for (let i = 0; i < rawLines.length; i++) {
     const lineNo = rawLines[i].sourceLine;
     let line = stripComment(rawLines[i].text, dialect).trim();
@@ -1021,7 +1056,7 @@ export function assembleProgram(
     // Handle org 0x7c00 (Real Mode / flat binary origin)
     const orgMatch = line.match(/^(?:\[?org\]?)\s+([^\]]+)\]?$/i);
     if (orgMatch) {
-      const val = parseIntLiteral(orgMatch[1].trim());
+      const val = evalSimpleExpr(orgMatch[1].trim(), symbols);
       if (val !== null) orgBase = val;
       continue;
     }
@@ -1034,8 +1069,19 @@ export function assembleProgram(
       continue;
     }
 
-    // FASM / NASM / GAS directives
-    if (/^format\s+/i.test(line) || /^\.intel_syntax/i.test(line) || /^\.att_syntax/i.test(line) || /^\.text$/i.test(line) || /^\.data$/i.test(line) || /^\.bss$/i.test(line) || /^\.rodata$/i.test(line) || /^\.align\b/i.test(line) || /^align\b/i.test(line) || /^extern\b/i.test(line) || /^\.extern\b/i.test(line) || /^times\s+/i.test(line)) {
+    // FASM / NASM / GAS directives (times is handled below!)
+    if (/^extern\b/i.test(line) || /^\.extern\b/i.test(line)) {
+      const extMatch = line.match(/^(?:extern|\.extern)\s+(.+)$/i);
+      if (extMatch) {
+        for (const part of extMatch[1].split(',')) {
+          const sym = part.trim().split(/\s+/)[0];
+          if (sym && /^[._a-zA-Z][._a-zA-Z0-9]*$/.test(sym)) externsSet.add(sym);
+        }
+      }
+      continue;
+    }
+
+    if (/^format\s+/i.test(line) || /^\.intel_syntax/i.test(line) || /^\.att_syntax/i.test(line) || /^\.text$/i.test(line) || /^\.data$/i.test(line) || /^\.bss$/i.test(line) || /^\.rodata$/i.test(line) || /^\.align\b/i.test(line) || /^align\b/i.test(line)) {
       if (/^\.text$/i.test(line)) currentSection = 'text';
       else if (/^\.data$/i.test(line)) currentSection = 'data';
       else if (/^\.rodata$/i.test(line)) currentSection = 'rodata';
@@ -1060,10 +1106,21 @@ export function assembleProgram(
       continue;
     }
 
-    const entryMatch = line.match(/^(?:entry|global|\.globl|\.global)\s+([._a-zA-Z][._a-zA-Z0-9]*)/i);
+    const entryMatch = line.match(/^(?:entry|global|\.globl|\.global)\s+(.+)$/i);
     if (entryMatch) {
-      globalEntry = entryMatch[1];
-      hasExplicitEntry = true;
+      const syms = entryMatch[1]
+        .split(',')
+        .map((s) => s.trim().split(/\s+/)[0])
+        .filter((s) => s && /^[._a-zA-Z][._a-zA-Z0-9]*$/.test(s));
+      for (const sym of syms) {
+        globalsSet.add(sym);
+        if (!hasExplicitEntry) {
+          globalEntry = sym;
+          hasExplicitEntry = true;
+        } else if (sym === '_start' || (sym === 'main' && globalEntry !== '_start')) {
+          globalEntry = sym;
+        }
+      }
       continue;
     }
 
@@ -1072,19 +1129,19 @@ export function assembleProgram(
     if (gasEqu) {
       const name = gasEqu[1];
       const expr = gasEqu[2];
-      const activeDataBase = orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE;
-      const curAddr =
-        currentSection === 'text'
-          ? (orgBase ?? TEXT_BASE)
-          : currentSection === 'bss'
-            ? BSS_BASE + BigInt(bssOffset)
-            : activeDataBase + BigInt(dataBytesArr.length);
-      const val = evalSimpleExpr(expr, symbols, curAddr);
-      if (val !== null) {
-        symbols.set(name, val);
+      const curAddr = getSectionAddr();
+      const secBase = getSectionBase();
+      const res = evalConstExpr(expr, symbols, { dollar: curAddr, sectionBase: secBase, scope: lastGlobalLabel });
+      if (res.ok && res.value !== null) {
+        symbols.set(name, res.value);
         constSymbols.add(name);
+        symbolMeta.set(name, { section: 'abs', lineNo, sourceFile: rawLines[i].sourceFile });
+      } else if (res.unresolvedSymbols.length > 0) {
+        deferredEqus.push({ name, expr, dollar: curAddr, sectionBase: secBase, scope: lastGlobalLabel, lineNo });
+        constSymbols.add(name);
+        symbolMeta.set(name, { section: 'abs', lineNo, sourceFile: rawLines[i].sourceFile });
       } else {
-        diagnostics.push({ line: lineNo, severity: 'error', message: `Cannot evaluate .equ expression: ${expr}` });
+        diagnostics.push({ line: lineNo, severity: 'error', message: res.error ?? `Cannot evaluate .equ expression: ${expr}` });
       }
       continue;
     }
@@ -1110,24 +1167,104 @@ export function assembleProgram(
     if (nasmEqu) {
       const name = nasmEqu[1];
       const expr = nasmEqu[2];
-      const activeDataBase = orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE;
-      const curAddr =
-        currentSection === 'bss' ? BSS_BASE + BigInt(bssOffset) : activeDataBase + BigInt(dataBytesArr.length);
-      const val = evalSimpleExpr(expr, symbols, curAddr);
-      if (val !== null) {
-        symbols.set(name, val);
+      const curAddr = getSectionAddr();
+      const secBase = getSectionBase();
+      const res = evalConstExpr(expr, symbols, { dollar: curAddr, sectionBase: secBase, scope: lastGlobalLabel });
+      if (res.ok && res.value !== null) {
+        symbols.set(name, res.value);
         constSymbols.add(name);
+        symbolMeta.set(name, { section: 'abs', lineNo, sourceFile: rawLines[i].sourceFile });
+      } else if (res.unresolvedSymbols.length > 0) {
+        deferredEqus.push({ name, expr, dollar: curAddr, sectionBase: secBase, scope: lastGlobalLabel, lineNo });
+        constSymbols.add(name);
+        symbolMeta.set(name, { section: 'abs', lineNo, sourceFile: rawLines[i].sourceFile });
       } else {
-        diagnostics.push({ line: lineNo, severity: 'error', message: `Cannot evaluate equ expression: ${expr}` });
+        diagnostics.push({ line: lineNo, severity: 'error', message: res.error ?? `Cannot evaluate equ expression: ${expr}` });
       }
       continue;
     }
 
     // Handle NASM/FASM data definition without colon: msg db "Hello", 10
-    const dataDefNoColon = line.match(/^([._a-zA-Z][._a-zA-Z0-9]*)\s+(db|dw|dd|dq|resb|resw|resd|resq)\s+(.+)$/i);
-    if (dataDefNoColon) {
-      label = dataDefNoColon[1];
+    const dataDefNoColon = line.match(/^([._a-zA-Z][._a-zA-Z0-9]*)\s+(db|dw|dd|dq|resb|resw|resd|resq|times)\s+(.+)$/i);
+    if (dataDefNoColon && dataDefNoColon[1].toLowerCase() !== 'times') {
+      let rawLbl = dataDefNoColon[1];
+      if (rawLbl.startsWith('.') && !rawLbl.startsWith('..@') && lastGlobalLabel) {
+        rawLbl = `${lastGlobalLabel}${rawLbl}`;
+      } else if (!rawLbl.startsWith('.')) {
+        lastGlobalLabel = rawLbl;
+      }
+      label = rawLbl;
       line = `${dataDefNoColon[2]} ${dataDefNoColon[3]}`;
+    }
+
+    // Handle NASM `times <count-expr> <directive-or-instruction>`
+    const timesMatch = line.match(/^times\s+(.+?)\s+(db|dw|dd|dq|resb|resw|resd|resq|nop|int3|[a-zA-Z][a-zA-Z0-9_]*(?:\s+.*)?)$/i);
+    if (timesMatch) {
+      if (label) {
+        if (definedLabels.has(label)) {
+          diagnostics.push({ line: lineNo, severity: 'error', message: `Duplicate label "${label}".` });
+        } else {
+          definedLabels.add(label);
+        }
+        symbols.set(label, getSectionAddr());
+      }
+      const countExpr = timesMatch[1].trim();
+      const bodyStr = timesMatch[2].trim();
+      const countRes = evalConstExpr(countExpr, symbols, {
+        dollar: getSectionAddr(),
+        sectionBase: getSectionBase(),
+        scope: lastGlobalLabel,
+      });
+      if (!countRes.ok || countRes.value === null) {
+        diagnostics.push({
+          line: lineNo,
+          severity: 'error',
+          message: countRes.error ?? `Invalid times count expression: "${countExpr}".`,
+        });
+        continue;
+      }
+      if (countRes.value < 0n) {
+        diagnostics.push({
+          line: lineNo,
+          severity: 'error',
+          message: `Negative times repeat count (${countRes.value.toString()}).`,
+        });
+        continue;
+      }
+      const count = Math.min(Number(countRes.value), 4096);
+      if (currentSection === 'data' || currentSection === 'rodata') {
+        const dMatch = bodyStr.match(/^(db|dw|dd|dq)\s+(.+)$/i);
+        if (dMatch) {
+          const kw = dMatch[1].toLowerCase();
+          const unitSize: 1 | 2 | 4 | 8 = kw === 'db' ? 1 : kw === 'dw' ? 2 : kw === 'dd' ? 4 : 8;
+          const unitBytes = parseDataItems(dMatch[2], unitSize, symbols, lineNo, diagnostics, {
+            baseOffset: dataBytesArr.length,
+            dollar: getSectionAddr(),
+            sectionBase: getSectionBase(),
+            scope: lastGlobalLabel,
+          });
+          for (let r = 0; r < count; r++) {
+            for (const b of unitBytes) dataBytesArr.push(b);
+          }
+        } else {
+          diagnostics.push({ line: lineNo, severity: 'error', message: `Unsupported directive after times in data section: "${bodyStr}".` });
+        }
+      } else if (currentSection === 'bss') {
+        const bMatch = bodyStr.match(/^(resb|resw|resd|resq)\s+(.+)$/i);
+        if (bMatch) {
+          const kw = bMatch[1].toLowerCase();
+          const mult = kw === 'resw' ? 2 : kw === 'resd' ? 4 : kw === 'resq' ? 8 : 1;
+          const val = evalSimpleExpr(bMatch[2], symbols, getSectionAddr(), getSectionBase(), lastGlobalLabel);
+          if (val !== null && val >= 0n) bssOffset += Math.min(count * Number(val) * mult, 65536);
+        } else {
+          diagnostics.push({ line: lineNo, severity: 'error', message: `Unsupported directive after times in bss section: "${bodyStr}".` });
+        }
+      } else {
+        for (let r = 0; r < count; r++) {
+          parsedLines.push({ lineNo, section: 'text', label: r === 0 ? label : undefined, content: bodyStr });
+        }
+      }
+      continue;
     }
 
     if (currentSection === 'data' || currentSection === 'rodata') {
@@ -1139,6 +1276,7 @@ export function assembleProgram(
         }
         const activeDataBase = orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE;
         symbols.set(label, activeDataBase + BigInt(dataBytesArr.length));
+        symbolMeta.set(label, { section: currentSection === 'rodata' ? 'rodata' : 'data', lineNo, sourceFile: rawLines[i].sourceFile });
       }
       if (!line) continue;
 
@@ -1146,14 +1284,21 @@ export function assembleProgram(
       if (dMatch) {
         const kw = dMatch[1].toLowerCase();
         const rest = dMatch[2].trim();
+        const dataOpts = {
+          baseOffset: dataBytesArr.length,
+          dollar: getSectionAddr(),
+          sectionBase: getSectionBase(),
+          scope: lastGlobalLabel,
+          fixups: dataFixups,
+        };
         if (kw === 'db' || kw === '.byte') {
-          dataBytesArr.push(...parseDataItems(rest, 1, symbols, lineNo, diagnostics));
+          dataBytesArr.push(...parseDataItems(rest, 1, symbols, lineNo, diagnostics, dataOpts));
         } else if (kw === 'dw' || kw === '.word') {
-          dataBytesArr.push(...parseDataItems(rest, 2, symbols, lineNo, diagnostics));
+          dataBytesArr.push(...parseDataItems(rest, 2, symbols, lineNo, diagnostics, dataOpts));
         } else if (kw === 'dd' || kw === '.long') {
-          dataBytesArr.push(...parseDataItems(rest, 4, symbols, lineNo, diagnostics));
+          dataBytesArr.push(...parseDataItems(rest, 4, symbols, lineNo, diagnostics, dataOpts));
         } else if (kw === 'dq' || kw === '.quad') {
-          dataBytesArr.push(...parseDataItems(rest, 8, symbols, lineNo, diagnostics));
+          dataBytesArr.push(...parseDataItems(rest, 8, symbols, lineNo, diagnostics, dataOpts));
         } else if (kw === '.ascii') {
           if ((rest.startsWith('"') && rest.endsWith('"') && rest.length >= 2) || (rest.startsWith("'") && rest.endsWith("'") && rest.length >= 2)) {
             dataBytesArr.push(...decodeEscapedString(rest.slice(1, -1)));
@@ -1167,13 +1312,16 @@ export function assembleProgram(
             diagnostics.push({ line: lineNo, severity: 'error', message: `${kw} expects a quoted string literal.` });
           }
         } else if (kw === '.space' || kw === '.skip') {
-          const val = evalSimpleExpr(rest, symbols);
+          const val = evalSimpleExpr(rest, symbols, getSectionAddr(), getSectionBase(), lastGlobalLabel);
           if (val === null || val < 0n) {
             diagnostics.push({ line: lineNo, severity: 'error', message: `Invalid ${kw} count: "${rest}".` });
           } else {
             for (let k = 0; k < Math.min(Number(val), 65536); k++) dataBytesArr.push(0);
           }
         }
+      if (currentSection === 'rodata') {
+        rodataSize += Math.max(0, dataBytesArr.length - (dataOpts.baseOffset ?? 0));
+      }
       } else {
         diagnostics.push({ line: lineNo, severity: 'error', message: `Invalid data directive: "${line}".` });
       }
@@ -1188,12 +1336,13 @@ export function assembleProgram(
           definedLabels.add(label);
         }
         symbols.set(label, BSS_BASE + BigInt(bssOffset));
+        symbolMeta.set(label, { section: 'bss', lineNo, sourceFile: rawLines[i].sourceFile });
       }
       if (!line) continue;
       const bMatch = line.match(/^(resb|resw|resd|resq|\.skip|\.space|\.zero)\s+(.+)$/i);
       if (bMatch) {
         const kw = bMatch[1].toLowerCase();
-        const val = evalSimpleExpr(bMatch[2], symbols);
+        const val = evalSimpleExpr(bMatch[2], symbols, getSectionAddr(), getSectionBase(), lastGlobalLabel);
         if (val === null || val < 0n) {
           diagnostics.push({ line: lineNo, severity: 'error', message: `Invalid ${kw} size: "${bMatch[2]}".` });
         } else {
@@ -1207,7 +1356,7 @@ export function assembleProgram(
     }
 
     // Text section
-    parsedLines.push({ lineNo, section: 'text', label, content: line });
+    parsedLines.push({ lineNo, section: 'text', label, content: line, sourceFile: rawLines[i].sourceFile });
   }
 
   // Pass 2: Assign exact addresses to text labels & instructions
@@ -1244,6 +1393,7 @@ export function assembleProgram(
         definedLabels.add(pl.label);
       }
       symbols.set(pl.label, pc);
+      symbolMeta.set(pl.label, { section: 'text', lineNo: pl.lineNo, sourceFile: pl.sourceFile });
     }
     if (!pl.content) continue;
 
@@ -1310,27 +1460,63 @@ export function assembleProgram(
     pc += BigInt(encoded.bytes.length);
   }
 
-  // Pass 3: Resolve scoped local labels (e.g., ".loop" -> "_start.loop") & constants
+  // Pass 2.5: Resolve deferred forward-referenced equ constants and data patch fixups
+  for (let pass = 0; pass < 3 && deferredEqus.length > 0; pass++) {
+    for (let idx = deferredEqus.length - 1; idx >= 0; idx--) {
+      const d = deferredEqus[idx];
+      const res = evalConstExpr(d.expr, symbols, { dollar: d.dollar, sectionBase: d.sectionBase, scope: d.scope });
+      if (res.ok && res.value !== null) {
+        symbols.set(d.name, res.value);
+        deferredEqus.splice(idx, 1);
+      }
+    }
+  }
+  for (const d of deferredEqus) {
+    diagnostics.push({ line: d.lineNo, severity: 'error', message: `Cannot resolve equ expression "${d.expr}".` });
+  }
+  for (const fix of dataFixups) {
+    const res = evalConstExpr(fix.expr, symbols, { dollar: fix.dollar, sectionBase: fix.sectionBase, scope: fix.scope });
+    if (!res.ok || res.value === null) {
+      diagnostics.push({
+        line: fix.lineNo,
+        severity: 'error',
+        message: res.error ?? `Undefined symbol or invalid expression in data directive: "${fix.expr}".`,
+      });
+      continue;
+    }
+    let tmp = BigInt.asUintN(fix.unitSize * 8, res.value);
+    for (let b = 0; b < fix.unitSize; b++) {
+      dataBytesArr[fix.byteOffset + b] = Number(tmp & 0xffn);
+      tmp >>= 8n;
+    }
+  }
+
+  // Pass 3: Resolve scoped local labels (e.g., ".loop" -> "_start.loop"), constants & AST expressions
   for (const p of pendingInstructions) {
+    const insAddr = textBase + BigInt(textBytesArr.length);
     const resolvedOps = p.operands.map((op) => {
       if (op.kind === 'label' && op.label) {
         let target = op.label;
-        if (target.startsWith('.') && p.scope && symbols.has(`${p.scope}${target}`)) {
+        if (target.startsWith('.') && !target.startsWith('..@') && p.scope && symbols.has(`${p.scope}${target}`)) {
           target = `${p.scope}${target}`;
         }
         if (constSymbols.has(target) && symbols.has(target)) {
           return { kind: 'imm' as const, imm: symbols.get(target)!, size: op.size };
         }
-        // Evaluate arithmetic expressions like "len + 1"
-        if (/[+\-*]/.test(target)) {
-          const val = evalSimpleExpr(target, symbols);
-          if (val !== null) {
-            return { kind: 'imm' as const, imm: val, size: op.size };
+        // Check if it's a compound AST expression (arithmetic, bitwise, shifts, parens, $, $$)
+        if (/[+\-*/%&|^~()<>]|\$/.test(target)) {
+          const ev = evalConstExpr(target, symbols, {
+            dollar: insAddr,
+            sectionBase: textBase,
+            scope: p.scope,
+          });
+          if (ev.ok && ev.value !== null) {
+            return { kind: 'imm' as const, imm: ev.value, size: op.size };
           }
           diagnostics.push({
             line: p.lineNo,
             severity: 'error',
-            message: `Undefined symbol or invalid expression "${op.label}".`,
+            message: ev.error ?? `Undefined symbol or invalid expression "${op.label}".`,
           });
           return { ...op, label: target };
         }
@@ -1345,18 +1531,22 @@ export function assembleProgram(
       }
       if (op.kind === 'mem' && op.memLabel) {
         let lbl = op.memLabel;
-        if (lbl.startsWith('.') && p.scope && symbols.has(`${p.scope}${lbl}`)) {
+        if (lbl.startsWith('.') && !lbl.startsWith('..@') && p.scope && symbols.has(`${p.scope}${lbl}`)) {
           lbl = `${p.scope}${lbl}`;
-        }
-        // Handle expressions like "text + len - 1" inside [rel ...]
-        if (lbl.includes('+') || lbl.includes('-') || lbl.includes('*')) {
-          const val = evalSimpleExpr(lbl, symbols);
-          if (val !== null) {
-            return { ...op, memLabel: undefined, disp: (op.disp ?? 0n) + val };
-          }
         }
         if (symbols.has(lbl)) {
           return { ...op, memLabel: lbl };
+        }
+        // Evaluate complex symbolic offset if present
+        if (/[+\-*/%&|^~()<>]|\$/.test(lbl)) {
+          const ev = evalConstExpr(lbl, symbols, {
+            dollar: insAddr,
+            sectionBase: textBase,
+            scope: p.scope,
+          });
+          if (ev.ok && ev.value !== null) {
+            return { ...op, memLabel: undefined, disp: (op.disp ?? 0n) + ev.value };
+          }
         }
         diagnostics.push({
           line: p.lineNo,
@@ -1367,7 +1557,7 @@ export function assembleProgram(
       return op;
     });
 
-    const address = textBase + BigInt(textBytesArr.length);
+    const address = insAddr;
     for (const b of p.bytes) textBytesArr.push(b);
 
     instructions.push({
@@ -1402,12 +1592,82 @@ export function assembleProgram(
     });
   }
 
+  const resolvedDataBase = orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE;
+  const resolvedExterns: string[] = [];
+  const unresolvedExterns: string[] = [];
+  for (const ext of externsSet) {
+    if (symbols.has(ext)) resolvedExterns.push(ext);
+    else unresolvedExterns.push(ext);
+  }
+
+  const symbolTable: LinkerSymbol[] = [];
+  for (const [name, addr] of symbols.entries()) {
+    const meta = symbolMeta.get(name);
+    const sec = meta?.section ?? (constSymbols.has(name) ? 'abs' : 'text');
+    symbolTable.push({
+      name,
+      address: addr,
+      section: sec,
+      bind: globalsSet.has(name) ? 'global' : 'local',
+      size: 0,
+      sourceLine: meta?.lineNo ?? 1,
+      sourceFile: meta?.sourceFile,
+    });
+  }
+  for (const ext of unresolvedExterns) {
+    symbolTable.push({
+      name: ext,
+      address: 0n,
+      section: 'extern',
+      bind: 'extern',
+      size: 0,
+      sourceLine: 1,
+    });
+  }
+  // Estimate sizes for adjacent symbols within each section
+  for (const sec of ['text', 'rodata', 'data', 'bss'] as const) {
+    const inSec = symbolTable
+      .filter((s) => s.section === sec)
+      .sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : 0));
+    const secEnd =
+      sec === 'text'
+        ? textBase + BigInt(textBytesArr.length)
+        : sec === 'bss'
+          ? BSS_BASE + BigInt(bssOffset)
+          : resolvedDataBase + BigInt(dataBytesArr.length);
+    for (let i = 0; i < inSec.length; i++) {
+      const next = i + 1 < inSec.length ? inSec[i + 1].address : secEnd;
+      inSec[i].size = next > inSec[i].address ? Number(next - inSec[i].address) : 0;
+    }
+  }
+  symbolTable.sort((a, b) => (a.address < b.address ? -1 : a.address > b.address ? 1 : a.name.localeCompare(b.name)));
+
+  const sections: SectionMapEntry[] = [
+    { name: '.text', base: textBase, size: textBytesArr.length, flags: 'RX', type: 'PROGBITS' },
+    { name: '.rodata', base: resolvedDataBase, size: rodataSize, flags: 'R', type: 'PROGBITS' },
+    { name: '.data', base: resolvedDataBase + BigInt(rodataSize), size: Math.max(0, dataBytesArr.length - rodataSize), flags: 'RW', type: 'PROGBITS' },
+    { name: '.bss', base: BSS_BASE, size: bssOffset, flags: 'RW', type: 'NOBITS' },
+  ];
+
+  const linker: LinkerInfo = {
+    entrySymbol: globalEntry,
+    globals: Array.from(globalsSet),
+    externs: Array.from(externsSet),
+    resolvedExterns,
+    unresolvedExterns,
+    includedFiles: linkedFiles,
+    sections,
+    symbolTable,
+    rodataBase: resolvedDataBase,
+    rodataSize,
+  };
+
   const program: CompiledProgram = {
     dialect,
     cpuMode,
     entryPoint,
     textBase,
-    dataBase: orgBase !== null && orgBase < 0x10000n ? orgBase + 0x0400n : DATA_BASE,
+    dataBase: resolvedDataBase,
     bssBase: BSS_BASE,
     textBytes: new Uint8Array(textBytesArr),
     dataBytes: new Uint8Array(dataBytesArr),
@@ -1418,6 +1678,7 @@ export function assembleProgram(
     ok: diagnostics.every((d) => d.severity !== 'error'),
     expandedSource: pre.expandedText,
     macroStats: { macros: pre.macroCount, repExpansions: pre.repExpansions },
+    linker,
   };
 
   if (program.ok && cpuMode === 'x86-64') {

@@ -46,8 +46,8 @@ const CYCLE_COST: Record<string, number> = {
   nop: 0.25, mov: 0.5, movabs: 0.5, movzx: 0.5, movsx: 0.5, movsxd: 0.5,
   lea: 1, xchg: 1.5, push: 1, pop: 1, pushfq: 2, popfq: 3,
   add: 1, sub: 1, inc: 1, dec: 1, neg: 1, not: 1, and: 1, or: 1, xor: 1,
-  test: 0.5, cmp: 0.5, shl: 1, sal: 1, shr: 1, sar: 1,
-  mul: 3, imul: 3, div: 18, idiv: 20, bswap: 1, popcnt: 3, cmpxchg: 5,
+  test: 0.5, cmp: 0.5, shl: 1, sal: 1, shr: 1, sar: 1, rol: 1, ror: 1, rcl: 2, rcr: 2,
+  mul: 3, imul: 3, div: 18, idiv: 20, bswap: 1, popcnt: 3, tzcnt: 3, lzcnt: 3, cmpxchg: 5,
   jmp: 1, call: 2, ret: 1, leave: 1.5, loop: 2,
   syscall: 45, int: 35, int3: 1, hlt: 1, cli: 2, sti: 2,
   cld: 1, std: 1, cdq: 1, cqo: 1, cdqe: 1,
@@ -58,6 +58,7 @@ const CYCLE_COST: Record<string, number> = {
   addss: 3, subss: 3, mulss: 4, divss: 11,
   addsd: 3, subsd: 3, mulsd: 4, divsd: 14,
   pxor: 0.5, xorps: 0.5, por: 0.5, pand: 0.5,
+  paddd: 1, psubd: 1, pcmpeqd: 1,
   comiss: 2, ucomiss: 2, comisd: 2, ucomisd: 2,
   cmpps: 3, shufps: 1, sqrtps: 12, sqrtsd: 13,
   cvtsi2sd: 6, cvttsd2si: 6,
@@ -536,8 +537,11 @@ export function encodeInstruction(
     return finalize(enc, m, operands);
   }
 
-  // Shifts
-  const shiftExt: Record<string, number> = { shl: 4, sal: 4, shr: 5, sar: 7 };
+  // Shifts & Rotates
+  const shiftExt: Record<string, number> = {
+    rol: 0, ror: 1, rcl: 2, rcr: 3,
+    shl: 4, sal: 4, shr: 5, sar: 7,
+  };
   if (shiftExt[m] !== undefined && d && s) {
     const opSz = d.size ?? (cpuMode === 'real-16' ? 16 : 64);
     const is64 = cpuMode === 'x86-64' && opSz === 64;
@@ -631,12 +635,12 @@ export function encodeInstruction(
     enc.opcode = [0x0f, 0xc8 + (rc & 7)];
     return finalize(enc, m, operands);
   }
-  if (m === 'popcnt' && d?.kind === 'reg' && s) {
+  if ((m === 'popcnt' || m === 'tzcnt' || m === 'lzcnt') && d?.kind === 'reg' && s) {
     const dc = regNum(d.reg);
     const mod = encodeModRmSib(dc, s, enc.notes);
     enc.prefix.push(0xf3);
     enc.rex = cpuMode === 'x86-64' ? buildRex((d.size ?? 64) === 64, dc, mod.x, mod.b) : null;
-    enc.opcode = [0x0f, 0xb8];
+    enc.opcode = [0x0f, m === 'popcnt' ? 0xb8 : m === 'tzcnt' ? 0xbc : 0xbd];
     enc.modrm = mod.modrm;
     enc.sib = mod.sib;
     enc.disp = mod.disp;
@@ -669,10 +673,13 @@ export function encodeInstruction(
     subsd:  { pfx: 0xf2, op: [0x0f, 0x5c] },
     mulsd:  { pfx: 0xf2, op: [0x0f, 0x59] },
     divsd:  { pfx: 0xf2, op: [0x0f, 0x5e] },
-    pxor:   { pfx: 0x66, op: [0x0f, 0xef] },
-    xorps:  { op: [0x0f, 0x57] },
-    por:    { pfx: 0x66, op: [0x0f, 0xeb] },
-    pand:   { pfx: 0x66, op: [0x0f, 0xdb] },
+    pxor:    { pfx: 0x66, op: [0x0f, 0xef] },
+    xorps:   { op: [0x0f, 0x57] },
+    por:     { pfx: 0x66, op: [0x0f, 0xeb] },
+    pand:    { pfx: 0x66, op: [0x0f, 0xdb] },
+    paddd:   { pfx: 0x66, op: [0x0f, 0xfe] },
+    psubd:   { pfx: 0x66, op: [0x0f, 0xfa] },
+    pcmpeqd: { pfx: 0x66, op: [0x0f, 0x76] },
     movss:  { pfx: 0xf3, op: [0x0f, 0x10] },
     addss:  { pfx: 0xf3, op: [0x0f, 0x58] },
     subss:  { pfx: 0xf3, op: [0x0f, 0x5c] },

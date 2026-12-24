@@ -250,48 +250,48 @@ export function useDesktopBridge() {
     (
       onRequest: (id: number, payload: string) => void,
       onStatus?: (status: string, clients: number) => void,
+      onLog?: (message: string) => void,
+      active = true,
     ): (() => void) => {
-      const w = window as unknown as {
-        __TAURI_INTERNALS__?: {
-          invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-        };
-        __TAURI__?: {
-          event?: {
-            listen?: (
-              event: string,
-              cb: (e: { payload: string[] }) => void,
-            ) => Promise<() => void>;
-          };
-        };
-      };
-      const listen = w.__TAURI__?.event?.listen;
-      if (!listen) return () => {};
+      const invoke = getTauriInvoke();
+      if (!invoke || !active) return () => {};
       let disposed = false;
-      const unsubs: (() => void)[] = [];
-      listen('gdb-server-request', (ev) => {
-        if (disposed || !Array.isArray(ev.payload) || ev.payload.length < 2) return;
-        const id = Number(ev.payload[0]);
-        if (!Number.isNaN(id)) onRequest(id, ev.payload[1]);
-      })
-        .then((fn) => {
-          if (disposed) fn();
-          else unsubs.push(fn);
-        })
-        .catch(() => {});
-      if (onStatus) {
-        listen('gdb-server-status', (ev) => {
-          if (disposed || !Array.isArray(ev.payload) || ev.payload.length < 2) return;
-          onStatus(ev.payload[0], Number(ev.payload[1]) || 0);
-        })
-          .then((fn) => {
-            if (disposed) fn();
-            else unsubs.push(fn);
-          })
-          .catch(() => {});
-      }
+      let timer: number | null = null;
+      let inFlight = false;
+
+      const tick = async () => {
+        if (disposed || inFlight) return;
+        inFlight = true;
+        try {
+          const batch = await invoke<string[][]>('gdb_server_poll');
+          if (!disposed && Array.isArray(batch)) {
+            for (const item of batch) {
+              if (!Array.isArray(item) || item.length < 2) continue;
+              if (item[0] === 'req' && item.length >= 3) {
+                const id = Number(item[1]);
+                if (!Number.isNaN(id)) onRequest(id, item[2]);
+              } else if (item[0] === 'status' && item.length >= 3 && onStatus) {
+                onStatus(item[1], Number(item[2]) || 0);
+              } else if (item[0] === 'log' && onLog) {
+                onLog(item[1]);
+              }
+            }
+          }
+        } catch {
+          // ignore transient poll errors while server is toggling
+        } finally {
+          inFlight = false;
+          if (!disposed) {
+            timer = window.setTimeout(tick, 20);
+          }
+        }
+      };
+
+      void tick();
+
       return () => {
         disposed = true;
-        unsubs.forEach((fn) => fn());
+        if (timer !== null) window.clearTimeout(timer);
       };
     },
     [],

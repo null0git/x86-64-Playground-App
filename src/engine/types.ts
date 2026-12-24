@@ -99,6 +99,37 @@ export interface Diagnostic {
   message: string;
 }
 
+export interface LinkerSymbol {
+  name: string;
+  address: bigint;
+  section: 'text' | 'rodata' | 'data' | 'bss' | 'abs' | 'extern';
+  bind: 'global' | 'local' | 'extern';
+  size: number;
+  sourceLine: number;
+  sourceFile?: string;
+}
+
+export interface SectionMapEntry {
+  name: '.text' | '.rodata' | '.data' | '.bss';
+  base: bigint;
+  size: number;
+  flags: string;
+  type: 'PROGBITS' | 'NOBITS';
+}
+
+export interface LinkerInfo {
+  entrySymbol: string;
+  globals: string[];
+  externs: string[];
+  resolvedExterns: string[];
+  unresolvedExterns: string[];
+  includedFiles: { name: string; line: number; via: 'include' | 'extern' }[];
+  sections: SectionMapEntry[];
+  symbolTable: LinkerSymbol[];
+  rodataBase: bigint;
+  rodataSize: number;
+}
+
 export interface CompiledProgram {
   dialect: AssemblerDialect;
   cpuMode?: CpuMode;
@@ -116,6 +147,7 @@ export interface CompiledProgram {
   elfBytes?: Uint8Array;
   expandedSource?: string;
   macroStats?: { macros: number; repExpansions: number };
+  linker?: LinkerInfo;
 }
 
 export interface MemoryHeatEntry {

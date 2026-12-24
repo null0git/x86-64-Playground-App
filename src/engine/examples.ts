@@ -997,5 +997,309 @@ _start:
     syscall
 `,
   },
+  {
+    id: 'hw-pit-pic-rtc',
+    title: 'Hardware: PIT Timer, PIC & RTC Alarm',
+    category: 'Hardware',
+    dialect: 'nasm',
+    args: '',
+    description: 'Programs PIT CH0 divisor=5, configures PIC vector base 0x20, sets frozen RTC time + alarm to raise IRQ1 & IRQ4.',
+    code: `section .text
+global _start
+_start:
+    ; Configure PIC vector base and unmask all IRQs
+    mov byte [0x520105], 0x20
+    mov byte [0x520101], 0xFF
+
+    ; Program PIT CH0 reload divisor = 5 and enable CH0
+    mov byte [0x520110], 5
+    mov byte [0x520111], 0
+    mov byte [0x520116], 1
+
+    ; Freeze RTC at 14:30:00 and set alarm to trigger IRQ4
+    mov byte [0x520129], 0x05
+    mov byte [0x520122], 14
+    mov byte [0x520121], 30
+    mov byte [0x520120], 0
+    mov byte [0x520128], 14
+    mov byte [0x520127], 30
+    mov byte [0x520126], 0
+
+    ; Wait loop for PIT ticks
+    mov rcx, 24
+.wait:
+    dec rcx
+    jnz .wait
+
+    movzx rdi, byte [0x52011A] ; PIT tick count
+    mov rax, 60
+    syscall
+`,
+  },
+  {
+    id: 'hw-gpio-pwm-fan',
+    title: 'Hardware: GPIO, 4-Ch PWM & Cooling Fan',
+    category: 'Hardware',
+    dialect: 'nasm',
+    args: '',
+    description: 'Configures GPIO Port A outputs, drives PWM CH0–CH3 duty cycles, and ramps the cooling fan while lighting the status LEDs.',
+    code: `section .text
+global _start
+_start:
+    ; GPIO Port A all output, pattern 0x55
+    mov byte [0x520140], 0xFF
+    mov byte [0x520141], 0x55
+
+    ; PWM Bank: CH0=75%, CH1=50%, CH2=25%
+    mov byte [0x520160], 1
+    mov byte [0x520161], 192
+    mov byte [0x520164], 1
+    mov byte [0x520165], 128
+    mov byte [0x520168], 1
+    mov byte [0x520169], 64
+
+    ; Spin cooling fan at 85% PWM
+    mov byte [0x5201C0], 216
+    mov byte [0x5201C3], 0x03
+
+    ; Mirror fan status on LED bar
+    mov al, 0xAA
+    out 0x80, al
+
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+`,
+  },
+  {
+    id: 'hw-scope-speaker',
+    title: 'Hardware: Oscilloscope & Tone Queue',
+    category: 'Hardware',
+    dialect: 'nasm',
+    args: '',
+    description: 'Selects a 660Hz triangle wave on the Waveform Generator, triggers scope capture, and queues a 3-note melody on the programmable speaker.',
+    code: `section .text
+global _start
+_start:
+    ; Configure Waveform Generator: Triangle (2), 660Hz, amp 105
+    mov byte [0x520180], 2
+    mov word [0x520181], 660
+    mov byte [0x520183], 105
+    mov byte [0x520185], 0x07 ; enable + run + capture
+
+    ; Enqueue 3 tones into Programmable Speaker FIFO
+    mov byte [0x5201D0], 2 ; sine wave
+    mov byte [0x5201D2], 15 ; 150ms
+    mov word [0x520080], 440
+    mov byte [0x5201D3], 1
+    mov word [0x520080], 554
+    mov byte [0x5201D3], 1
+    mov word [0x520080], 659
+    mov byte [0x5201D3], 1
+    mov al, 3
+    out 0x61, al ; enable PC speaker gate
+
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+`,
+  },
+  {
+    id: 'hw-sd-ethernet',
+    title: 'Hardware: Virtual SD Card & Ethernet Loopback',
+    category: 'Hardware',
+    dialect: 'nasm',
+    args: '',
+    description: 'Writes a tagged 512B sector to Virtual SD LBA 1, reads it back, and transmits a 6-byte Ethernet frame through loopback (raising IRQ7).',
+    code: `section .text
+global _start
+_start:
+    ; Select SD sector 1 and write "HELLO!" into window 0x520800
+    mov byte [0x520200], 1
+    mov byte [0x520800], 'H'
+    mov byte [0x520801], 'E'
+    mov byte [0x520802], 'L'
+    mov byte [0x520803], 'L'
+    mov byte [0x520804], 'O'
+    mov byte [0x520805], '!'
+    mov byte [0x520201], 2 ; CMD_WRITE
+
+    ; Send 6-byte Ethernet frame via loopback
+    mov byte [0x520A00], 0xDE
+    mov byte [0x520A01], 0xAD
+    mov byte [0x520A02], 0xBE
+    mov byte [0x520A03], 0xEF
+    mov byte [0x520A04], 0x00
+    mov byte [0x520A05], 0x01
+    mov byte [0x520228], 6
+    mov byte [0x52022A], 1 ; SEND
+
+    movzx rdi, byte [0x520B02] ; 0xBE from RX buffer
+    mov rax, 60
+    syscall
+`,
+  },
+  {
+    id: 'hw-sensors-suite',
+    title: 'Hardware: Ultrasonic, BME280 & IMU Readout',
+    category: 'Hardware',
+    dialect: 'nasm',
+    args: '',
+    description: 'Triggers the HC-SR04 ultrasonic sensor, reads echo µs, BME280 humidity & pressure, and displays distance on the 7-segment display.',
+    code: `section .text
+global _start
+_start:
+    ; Trigger ultrasonic pulse
+    mov byte [0x5201A8], 1
+    movzx rbx, byte [0x5201AB] ; distance cm
+    mov word [0x520034], bx    ; display cm on 7-seg
+
+    ; Read BME280 pressure (hPa)
+    movzx rdi, word [0x5201A2]
+    ; Display status on LCD direct RAM
+    mov byte [0x520050], 'U'
+    mov byte [0x520051], 'S'
+    mov byte [0x520052], ' '
+    mov byte [0x520053], 'O'
+    mov byte [0x520054], 'K'
+
+    mov rax, 60
+    syscall
+`,
+  },
+  {
+    id: 'algo-popcount-demo',
+    title: 'Bitwise Popcount & Parity',
+    category: 'Basics',
+    dialect: 'nasm',
+    args: '',
+    description: 'Counts the number of 1-bits in 0xDEAD using Brian Kernighan\'s n & (n - 1) trick.',
+    code: `section .text
+global _start
+_start:
+    mov rax, 0xDEAD
+    xor rdi, rdi
+.next:
+    test rax, rax
+    jz .done
+    lea rbx, [rax - 1]
+    and rax, rbx
+    inc rdi
+    jmp .next
+.done:
+    mov rax, 60
+    syscall
+`,
+  },
+  {
+    id: 'algo-recursive-fact',
+    title: 'Recursive Factorial (ABI Stack)',
+    category: 'Basics',
+    dialect: 'nasm',
+    args: '',
+    description: 'Demonstrates clean recursive stack frames computing 5! = 120.',
+    code: `section .text
+global _start
+
+fact:
+    cmp rdi, 1
+    jg .rec
+    mov rax, 1
+    ret
+.rec:
+    push rdi
+    dec rdi
+    call fact
+    pop rdi
+    imul rax, rdi
+    ret
+
+_start:
+    mov rdi, 5
+    call fact
+    mov rdi, rax
+    mov rax, 60
+    syscall
+`,
+  },
+  {
+    id: 'gui-vga-banner',
+    title: 'VGA Text Mode Color Banner',
+    category: 'Display',
+    dialect: 'nasm',
+    args: '',
+    description: 'Draws a vibrant color-coded banner directly into VGA text memory at 0xB8000. Open the Display tab to inspect it.',
+    code: `section .data
+    msg db "X86-64 PLAYGROUND VGA", 0
+
+section .text
+global _start
+_start:
+    lea rsi, [rel msg]
+    mov rdi, 0xB8000
+    mov ah, 0x1F ; bright white on blue
+.draw:
+    lodsb
+    test al, al
+    jz .done
+    mov word [rdi], ax
+    add rdi, 2
+    inc ah
+    cmp ah, 0x1F
+    jbe .draw
+    mov ah, 0x1A
+    jmp .draw
+.done:
+    mov rax, 60
+    xor rdi, rdi
+    syscall
+`,
+  },
+  {
+    id: 'simd-vector-xor',
+    title: 'SIMD: Parallel 128-bit Vector XOR',
+    category: 'SIMD',
+    dialect: 'nasm',
+    args: '',
+    description: 'XORs 16 bytes (128 bits) simultaneously in one pxor instruction using XMM registers.',
+    code: `section .data
+    a dd 0xAA, 0xBB, 0xCC, 0xDD
+    b dd 0xFF, 0xFF, 0xFF, 0xFF
+
+section .text
+global _start
+_start:
+    movdqu xmm0, [rel a]
+    movdqu xmm1, [rel b]
+    pxor xmm0, xmm1
+    movdqu [rel a], xmm0
+    mov edi, [rel a] ; 0xAA ^ 0xFF = 0x55 (85)
+    mov rax, 60
+    syscall
+`,
+  },
+  {
+    id: 'expr-nasm-ast',
+    title: 'NASM AST Expressions & Macros',
+    category: 'Basics',
+    dialect: 'nasm',
+    args: '',
+    description: 'Uses %define, operator precedence, bitwise shifts, and times repetition evaluated by the AST expression engine.',
+    code: `%define BASE (1 << 4)
+%define OFFSET ((3 + 5) * 2)
+
+section .data
+    table times 4 db (BASE | 0x05)
+
+section .text
+global _start
+_start:
+    mov rdi, BASE + OFFSET ; 16 + 16 = 32
+    movzx rax, byte [rel table]
+    add rdi, rax           ; 32 + 21 = 53
+    mov rax, 60
+    syscall
+`,
+  },
 ];
 

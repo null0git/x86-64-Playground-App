@@ -111,6 +111,133 @@
   font-variant-numeric: tabular-nums;
 }
 
+@keyframes stackSlotPush {
+  0% {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.985);
+    background-color: rgba(34, 197, 94, 0.28);
+  }
+  55% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    background-color: rgba(34, 197, 94, 0.14);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    background-color: transparent;
+  }
+}
+
+@keyframes stackSlotMutate {
+  0% {
+    background-color: rgba(245, 158, 11, 0.28);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+@keyframes stackDeltaSlide {
+  0% {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes stackArrowBounce {
+  0%, 100% {
+    transform: translateX(0);
+  }
+  50% {
+    transform: translateX(3px);
+  }
+}
+
+.anim-stack-push {
+  animation: stackSlotPush 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.anim-stack-mutate {
+  animation: stackSlotMutate 550ms ease-out forwards;
+}
+
+.anim-stack-delta {
+  animation: stackDeltaSlide 300ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.anim-rsp-arrow {
+  animation: stackArrowBounce 650ms ease-in-out 2;
+}
+
+@keyframes pipeFlushSlide {
+  0% {
+    opacity: 0;
+    transform: translateX(-18px) skewX(-12deg) scale(0.92);
+    background-color: rgba(245, 158, 11, 0.45);
+  }
+  45% {
+    opacity: 1;
+    transform: translateX(3px) skewX(-4deg) scale(1.04);
+    background-color: rgba(239, 68, 68, 0.35);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0) skewX(0deg) scale(1);
+  }
+}
+
+@keyframes pipeFlushRowSweep {
+  0% {
+    background-position: -120% 0;
+  }
+  100% {
+    background-position: 220% 0;
+  }
+}
+
+@keyframes pipeStagePop {
+  0% {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.anim-pipe-flush {
+  animation: pipeFlushSlide 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(245, 158, 11, 0.16),
+    rgba(245, 158, 11, 0.16) 4px,
+    rgba(239, 68, 68, 0.08) 4px,
+    rgba(239, 68, 68, 0.08) 8px
+  );
+}
+
+.anim-pipe-flush-row {
+  background-image: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(245, 158, 11, 0.14) 50%,
+    transparent 100%
+  );
+  background-size: 50% 100%;
+  background-repeat: no-repeat;
+  animation: pipeFlushRowSweep 900ms cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.anim-pipe-stage {
+  animation: pipeStagePop 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

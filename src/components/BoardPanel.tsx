@@ -1,6 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Volume2, VolumeX, RotateCcw, Send, Zap } from 'lucide-react';
 import { HardwareSnapshot, KEYPAD_LAYOUT, VirtualHardwareBus } from '../engine/peripherals';
+import {
+  ExtendedIoCards,
+  RegistersDocsTab,
+  ScopeSignalTab,
+  StorageNetTab,
+  TimersIrqTab,
+} from './HardwareExtendedTabs';
+
+type HwSubTab = 'lab' | 'scope' | 'irq' | 'io' | 'docs';
 
 interface BoardPanelProps {
   hardware: VirtualHardwareBus;
@@ -34,11 +43,11 @@ const SevenSegDigit: React.FC<{ mask: number; green: boolean }> = ({ mask, green
 export const BoardPanel: React.FC<BoardPanelProps> = ({ hardware, hwVersion, onSync }) => {
   const snap: HardwareSnapshot = hardware.getSnapshot();
   const [audioMuted, setAudioMuted] = useState(true);
+  const [hwTab, setHwTab] = useState<HwSubTab>('lab');
   const [uartInput, setUartInput] = useState('');
   const [uartHex, setUartHex] = useState(false);
   const [dcWheelAngle, setDcWheelAngle] = useState(0);
   const oledCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const logicCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const oscRef = useRef<OscillatorNode | null>(null);
   const gainRef = useRef<GainNode | null>(null);
@@ -70,62 +79,6 @@ export const BoardPanel: React.FC<BoardPanelProps> = ({ hardware, hwVersion, onS
       }
     }
   }, [snap.oledData, snap.oledTheme, hwVersion]);
-
-  // Render 8-channel Logic Analyzer scrolling timing diagram
-  useEffect(() => {
-    const canvas = logicCanvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const W = canvas.width;
-    const H = canvas.height;
-    ctx.fillStyle = '#0c0e12';
-    ctx.fillRect(0, 0, W, H);
-    const channels = [
-      { label: 'LED0', color: '#4ade80' },
-      { label: 'LED1', color: '#38bdf8' },
-      { label: 'LED2', color: '#fbbf24' },
-      { label: 'BUZZ', color: '#f472b6' },
-      { label: 'BTN0', color: '#a78bfa' },
-      { label: 'PWM', color: '#fb923c' },
-      { label: 'UART', color: '#22d3ee' },
-      { label: 'STEP', color: '#e2e8f0' },
-    ];
-    const rowH = H / channels.length;
-    const samples = snap.logicSamples;
-    const dx = samples.length > 1 ? (W - 38) / Math.max(1, samples.length - 1) : 6;
-
-    ctx.font = '9px monospace';
-    channels.forEach((ch, c) => {
-      const baseY = c * rowH + rowH - 3;
-      const hiY = c * rowH + 3;
-      ctx.strokeStyle = '#1b1f27';
-      ctx.beginPath();
-      ctx.moveTo(0, (c + 1) * rowH);
-      ctx.lineTo(W, (c + 1) * rowH);
-      ctx.stroke();
-
-      ctx.fillStyle = ch.color;
-      ctx.fillText(ch.label, 3, baseY - 1);
-
-      if (samples.length === 0) return;
-      ctx.strokeStyle = ch.color;
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      samples.forEach((s, i) => {
-        const x = 36 + i * dx;
-        const hi = (s.mask & (1 << c)) !== 0;
-        const y = hi ? hiY : baseY;
-        if (i === 0) ctx.moveTo(x, y);
-        else {
-          const prevHi = (samples[i - 1].mask & (1 << c)) !== 0;
-          if (prevHi !== hi) ctx.lineTo(x, prevHi ? hiY : baseY);
-          ctx.lineTo(x, y);
-        }
-      });
-      ctx.stroke();
-    });
-  }, [snap.logicSamples, hwVersion]);
 
   // Web Audio square-wave piezo buzzer
   useEffect(() => {
@@ -206,8 +159,8 @@ export const BoardPanel: React.FC<BoardPanelProps> = ({ hardware, hwVersion, onS
       {/* Header toolbar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 px-2.5 py-1.5 text-[10.5px]">
         <div className="font-mono text-[var(--text-muted)]">
-          MMIO <span className="text-[var(--syn-label)]">0x520000..0x5207FF</span> · Ports{' '}
-          <span className="text-[var(--syn-label)]">0x42/0x60/0x80/0x3F8</span>
+          MMIO <span className="text-[var(--syn-label)]">0x520000..0x520FFF</span> · Ports{' '}
+          <span className="text-[var(--syn-label)]">0x20/0x40/0x60/0x80/0x3F8</span>
         </div>
         <div className="flex items-center gap-1.5">
           <button
@@ -232,13 +185,42 @@ export const BoardPanel: React.FC<BoardPanelProps> = ({ hardware, hwVersion, onS
             className="inline-flex items-center gap-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <RotateCcw className="h-3 w-3" />
-            Reset
+            Reset All
           </button>
         </div>
       </div>
 
+      {/* Sub-tab strip */}
+      <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 py-1 text-[10px] font-medium">
+        {([
+          { id: 'lab', label: 'Board & I/O' },
+          { id: 'scope', label: 'Scope & Logic' },
+          { id: 'irq', label: 'Timers & IRQ' },
+          { id: 'io', label: 'Storage & Net' },
+          { id: 'docs', label: 'Registers & Docs' },
+        ] as const).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setHwTab(t.id)}
+            className={`shrink-0 border px-2 py-0.5 transition-colors ${
+              hwTab === t.id
+                ? 'border-[var(--accent)] bg-[var(--accent)]/15 text-[var(--text-primary)]'
+                : 'border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
       {/* Scrollable embedded lab grid */}
       <div className="flex-1 overflow-auto p-2.5 space-y-2.5">
+        {hwTab === 'scope' && <ScopeSignalTab hardware={hardware} snap={snap} onSync={onSync} />}
+        {hwTab === 'irq' && <TimersIrqTab hardware={hardware} snap={snap} onSync={onSync} />}
+        {hwTab === 'io' && <StorageNetTab hardware={hardware} snap={snap} onSync={onSync} />}
+        {hwTab === 'docs' && <RegistersDocsTab hardware={hardware} snap={snap} onSync={onSync} />}
+        {hwTab === 'lab' && (<>
         {/* 1. LEDs + RGB + 7-Segment */}
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5">
           <div className="border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/35 p-2 space-y-2">
@@ -692,45 +674,9 @@ export const BoardPanel: React.FC<BoardPanelProps> = ({ hardware, hwVersion, onS
           </div>
         </div>
 
-        {/* 6. Logic Analyzer */}
-        <div className="border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/35 p-2 space-y-1">
-          <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-            <span>8-Channel Logic Analyzer</span>
-            <span className="font-mono text-[var(--text-muted)]">{snap.logicSamples.length} samples</span>
-          </div>
-          <canvas
-            ref={logicCanvasRef}
-            width={480}
-            height={112}
-            className="w-full border border-[var(--border-hairline)] bg-[#0c0e12]"
-          />
-        </div>
-
-        {/* 7. I2C / SPI Virtual Bus Log */}
-        <div className="border border-[var(--border-hairline)] bg-[var(--bg-elevated)]/35 p-2 space-y-1">
-          <div className="text-[10px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
-            I²C / SPI Bus Log &amp; EEPROM (0x5200B0..BA)
-          </div>
-          {snap.busLog.length === 0 ? (
-            <div className="font-mono text-[10px] text-[var(--text-muted)]">
-              Write addr→0x5200B0, data→0x5200B1, cmd→0x5200B2 (1=EEPROM W, 2=EEPROM R, 3=SPI, 4=RTC).
-            </div>
-          ) : (
-            <div className="max-h-24 overflow-auto font-mono text-[10px]">
-              {snap.busLog.map((t) => (
-                <div key={t.id} className="flex gap-2 border-b border-[var(--border-hairline)]/30 py-0.5">
-                  <span className="text-sky-400">{t.bus}</span>
-                  <span className={t.dir === 'W' ? 'text-amber-400' : 'text-emerald-400'}>{t.dir}</span>
-                  <span className="text-[var(--text-secondary)]">{t.dev}</span>
-                  <span className="text-[var(--text-muted)]">
-                    @{t.addr.toString(16).padStart(2, '0')}={t.data.toString(16).padStart(2, '0')}
-                  </span>
-                  <span className="ml-auto text-[var(--text-muted)]">#{t.step}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        {/* 6. Extended I/O, PWM Bank, Fan, Speaker & Advanced Sensors */}
+        <ExtendedIoCards hardware={hardware} snap={snap} onSync={onSync} />
+        </>)}
       </div>
     </div>
   );
