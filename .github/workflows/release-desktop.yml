@@ -24,12 +24,12 @@ on:
       publish_release:
         description: 'Publish artifacts to a GitHub Release'
         required: false
-        default: false
+        default: true
         type: boolean
       draft:
         description: 'Create GitHub Release as draft'
         required: false
-        default: true
+        default: false
         type: boolean
       prerelease:
         description: 'Mark GitHub Release as prerelease'
@@ -559,7 +559,7 @@ jobs:
     name: Publish GitHub Release
     needs: [prepare, build]
     # Publish whichever OS installers succeeded even if one platform fails independently
-    if: ${{ always() && needs.prepare.result == 'success' && needs.build.result != 'cancelled' && (github.event_name == 'push' || inputs.publish_release == true) }}
+    if: ${{ always() && needs.prepare.result == 'success' && needs.build.result != 'cancelled' && (github.event_name == 'push' || inputs.publish_release != false) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -609,7 +609,7 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           target_commitish: ${{ needs.prepare.outputs.commit_sha }}
           name: '${{ env.APP_NAME }} ${{ needs.prepare.outputs.tag }}'
-          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft == true }}
           prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
           make_latest: 'true'
           generate_release_notes: true

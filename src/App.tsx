@@ -21,6 +21,7 @@ import {
   FileDown,
   Shield,
   Package,
+  Palette,
 } from 'lucide-react';
 import {
   AssemblerDialect,
@@ -57,7 +58,14 @@ import { ConsolePanel, ConsoleTab } from './components/ConsolePanel';
 import { DesktopBuildModal } from './components/DesktopBuildModal';
 import { ReferenceModal } from './components/ReferenceModal';
 import { ProtectionsModal } from './components/ProtectionsModal';
+import { ThemeSettingsModal } from './components/ThemeSettingsModal';
 import { CommandPalette, PaletteAction } from './components/CommandPalette';
+import {
+  CUSTOM_THEME_STORAGE_KEY,
+  CustomThemeState,
+  applyThemeToDocument,
+  loadSavedCustomTheme,
+} from './engine/themes';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall';
 import { useDesktopBridge } from './hooks/useDesktopBridge';
 import { handleGdbServerCommand } from './engine/gdbRemote';
@@ -214,6 +222,8 @@ export default function App() {
     }
   });
 
+  const [customTheme, setCustomTheme] = useState<CustomThemeState>(loadSavedCustomTheme);
+
   const [lowRamMode] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem(LOW_RAM_KEY);
@@ -266,6 +276,7 @@ export default function App() {
   const [showRefModal, setShowRefModal] = useState(false);
   const [showBuildModal, setShowBuildModal] = useState(false);
   const [showProtectionsModal, setShowProtectionsModal] = useState(false);
+  const [showThemeModal, setShowThemeModal] = useState(false);
   const [showPalette, setShowPalette] = useState(false);
   const [heatmapEnabled, setHeatmapEnabled] = useState(true);
   const [heatVersion, setHeatVersion] = useState(0);
@@ -282,17 +293,19 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const bundleInputRef = useRef<HTMLInputElement>(null);
 
-  // Sync dark mode class on <html>
+  // Sync dark mode class and custom theme CSS tokens on <html>
   useEffect(() => {
     const root = document.documentElement;
     if (darkMode) root.classList.add('dark');
     else root.classList.remove('dark');
+    applyThemeToDocument(root, customTheme, darkMode);
     try {
       localStorage.setItem(THEME_KEY, darkMode ? 'dark' : 'light');
+      localStorage.setItem(CUSTOM_THEME_STORAGE_KEY, JSON.stringify(customTheme));
     } catch {
       // ignore
     }
-  }, [darkMode]);
+  }, [darkMode, customTheme]);
 
   // Persist workspace tabs offline in localStorage
   useEffect(() => {
@@ -1626,6 +1639,7 @@ export default function App() {
       { id: 'ref', label: 'Open Linux & Windows Syscall Reference', category: 'Help', onExecute: () => setShowRefModal(true) },
       { id: 'install', label: 'Desktop Installers (Win / macOS / Linux)', category: 'App', onExecute: () => setShowBuildModal(true) },
       { id: 'check-updates', label: 'Check for Desktop Updates', category: 'App', onExecute: () => desktop.checkForUpdates() },
+      { id: 'theme-settings', label: 'Open Theme & Syntax Color Editor', category: 'App', onExecute: () => setShowThemeModal(true) },
       { id: 'theme', label: darkMode ? 'Switch to Light Theme' : 'Switch to Dark Theme', category: 'App', onExecute: () => setDarkMode((v) => !v) },
     ],
     [
@@ -1867,6 +1881,15 @@ export default function App() {
             className="inline-flex h-7 w-7 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
           >
             <Save className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowThemeModal(true)}
+            aria-label="Theme & syntax color settings"
+            title="Theme & Syntax Color Editor"
+            className="inline-flex h-7 w-7 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+          >
+            <Palette className="h-3.5 w-3.5" />
           </button>
           <button
             type="button"
@@ -2308,6 +2331,7 @@ export default function App() {
         canInstallPWA={isInstallable}
         onInstallPWA={install}
         isTauri={desktop.isTauri}
+        rustBuildInfo={desktop.rustBuildInfo}
         updateState={desktop.updateState}
         onCheckUpdates={desktop.checkForUpdates}
       />
@@ -2318,6 +2342,16 @@ export default function App() {
         onClose={() => setShowProtectionsModal(false)}
         protections={protections}
         onChange={setProtections}
+      />
+
+      {/* Custom Theme & Syntax Highlighting Settings Modal */}
+      <ThemeSettingsModal
+        open={showThemeModal}
+        onClose={() => setShowThemeModal(false)}
+        darkMode={darkMode}
+        onToggleDarkMode={setDarkMode}
+        customTheme={customTheme}
+        onChangeTheme={setCustomTheme}
       />
 
       {/* Keyboard-Driven Command Palette (Ctrl+K / Ctrl+Shift+P) */}

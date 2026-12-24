@@ -72,11 +72,21 @@ export function useDesktopBridge() {
   const [updateState, setUpdateState] = useState<UpdateCheckState>({ status: 'idle' });
   const [recentFiles, setRecentFiles] = useState<RecentFile[]>(loadRecentFiles);
   const [launchFiles, setLaunchFiles] = useState<NativeFilePayload[]>([]);
+  const [rustBuildInfo, setRustBuildInfo] = useState<{ version: string; fingerprint: string } | null>(null);
 
   useEffect(() => {
     const invoke = getTauriInvoke();
     setIsTauri(Boolean(invoke));
     if (!invoke) return;
+    invoke<string[]>('get_rust_build_info')
+      .then((info) => {
+        if (Array.isArray(info) && info.length >= 2) {
+          setRustBuildInfo({ version: info[0], fingerprint: info[1] });
+        }
+      })
+      .catch(() => {
+        // ignore if older shell binary lacks get_rust_build_info
+      });
     invoke<string[][]>('get_launch_files')
       .then((items) => {
         if (!Array.isArray(items) || items.length === 0) return;
@@ -289,6 +299,7 @@ export function useDesktopBridge() {
 
   return {
     isTauri,
+    rustBuildInfo,
     launchFiles,
     clearLaunchFiles,
     openNativeFile,

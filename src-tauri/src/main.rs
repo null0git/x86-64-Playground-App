@@ -491,7 +491,177 @@ fn gdb_server_reply(
     Ok(())
 }
 
+const APP_IDENTIFIER: &str = "it.halb.x64playground.desktop";
+const FRONTEND_FINGERPRINT: &str = env!("X64_FRONTEND_FINGERPRINT");
+
+fn purge_dir_if_exists(path: &Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    fs::remove_dir_all(path).is_ok()
+}
+
+fn app_stamp_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        return std::env::var_os("LOCALAPPDATA")
+            .map(|d| std::path::PathBuf::from(d).join(APP_IDENTIFIER));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return std::env::var_os("HOME").map(|h| {
+            std::path::PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join(APP_IDENTIFIER)
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
+            })
+            .map(|d| d.join(APP_IDENTIFIER));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn purge_platform_webview_caches() -> bool {
+    let Some(local_data) = std::env::var_os("LOCALAPPDATA") else {
+        return true;
+    };
+    let eb = std::path::PathBuf::from(local_data)
+        .join(APP_IDENTIFIER)
+        .join("EBWebView");
+    let default_profile = eb.join("Default");
+    let mut ok = true;
+    for sub in [
+        "Service Worker",
+        "Cache",
+        "Code Cache",
+        "GPUCache",
+        "DawnCache",
+        "DawnWebGPUCache",
+        "DawnGraphiteCache",
+        "CacheStorage",
+    ] {
+        if !purge_dir_if_exists(&default_profile.join(sub)) {
+            ok = false;
+        }
+    }
+    for sub in ["GrShaderCache", "ShaderCache"] {
+        if !purge_dir_if_exists(&eb.join(sub)) {
+            ok = false;
+        }
+    }
+    ok
+}
+
+#[cfg(target_os = "macos")]
+fn purge_platform_webview_caches() -> bool {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return true;
+    };
+    let mut ok = true;
+    let caches_dir = home.join("Library").join("Caches").join(APP_IDENTIFIER);
+    if !purge_dir_if_exists(&caches_dir) {
+        ok = false;
+    }
+    let website_data = home
+        .join("Library")
+        .join("WebKit")
+        .join(APP_IDENTIFIER)
+        .join("WebsiteData");
+    for sub in [
+        "ServiceWorkers",
+        "CacheStorage",
+        "Default/ServiceWorkers",
+        "Default/CacheStorage",
+    ] {
+        if !purge_dir_if_exists(&website_data.join(sub)) {
+            ok = false;
+        }
+    }
+    ok
+}
+
+#[cfg(target_os = "linux")]
+fn purge_platform_webview_caches() -> bool {
+    let mut ok = true;
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache"))
+        });
+    if let Some(root) = cache_root {
+        if !purge_dir_if_exists(&root.join(APP_IDENTIFIER)) {
+            ok = false;
+        }
+    }
+    let data_root = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
+        });
+    if let Some(root) = data_root {
+        let base = root.join(APP_IDENTIFIER);
+        for sub in ["serviceworkers", "cache", "caches", "WebKitCache"] {
+            if !purge_dir_if_exists(&base.join(sub)) {
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn purge_platform_webview_caches() -> bool {
+    true
+}
+
+/// Removes stale WebView Service Worker and HTTP/Code caches before the WebView
+/// initializes whenever the embedded frontend fingerprint changes.
+/// Leaves Local Storage untouched so user assembly tabs, VFS files, and themes persist.
+fn clean_stale_webview_caches_if_needed() {
+    if FRONTEND_FINGERPRINT.is_empty() || FRONTEND_FINGERPRINT == "missing" {
+        return;
+    }
+    let Some(dir) = app_stamp_dir() else {
+        return;
+    };
+    let stamp_path = dir.join(".x64_frontend_fp");
+    if let Ok(prev) = fs::read_to_string(&stamp_path) {
+        if prev.trim() == FRONTEND_FINGERPRINT {
+            return;
+        }
+    }
+    if purge_platform_webview_caches() {
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(&stamp_path, FRONTEND_FINGERPRINT);
+    }
+}
+
+/// Returns [cargo_pkg_version, embedded_frontend_fingerprint] so the UI can verify
+/// the native desktop shell matches the embedded frontend bundle.
+#[tauri::command]
+fn get_rust_build_info() -> Vec<String> {
+    vec![
+        env!("CARGO_PKG_VERSION").to_string(),
+        FRONTEND_FINGERPRINT.to_string(),
+    ]
+}
+
 fn main() {
+    clean_stale_webview_caches_if_needed();
+
     tauri::Builder::default()
         .manage(GdbServerState::default())
         .invoke_handler(tauri::generate_handler![
@@ -503,6 +673,7 @@ fn main() {
             stop_gdb_server,
             get_gdb_server_status,
             gdb_server_reply,
+            get_rust_build_info,
         ])
         .run(tauri::generate_context!())
         .expect("error while running x86-64 Playground");

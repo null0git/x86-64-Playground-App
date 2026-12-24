@@ -21,11 +21,13 @@ if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
         const regs = await navigator.serviceWorker.getRegistrations();
         const hadSw = regs.length > 0;
         await Promise.all(regs.map((r) => r.unregister()));
+        let hadCaches = false;
         if ('caches' in window) {
           const keys = await caches.keys();
+          hadCaches = keys.length > 0;
           await Promise.all(keys.map((k) => caches.delete(k)));
         }
-        if (hadSw && !sessionStorage.getItem('x64_sw_purged')) {
+        if ((hadSw || hadCaches) && !sessionStorage.getItem('x64_sw_purged')) {
           sessionStorage.setItem('x64_sw_purged', '1');
           window.location.reload();
         }

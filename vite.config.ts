@@ -3,8 +3,11 @@ import react from '@vitejs/plugin-react';
 import {execSync} from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import {fileURLToPath} from 'url';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
+
+const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const KILLSWITCH_SW = `// X64_TAURI_SW_KILLSWITCH
 // Replaces any previously cached Workbox Service Worker in native Tauri WebViews.
@@ -47,7 +50,7 @@ function tryGit(cmd: string): string {
 }
 
 function resolveBuildInfo(isTauriBuild: boolean) {
-  const pkgPath = path.resolve(__dirname, 'package.json');
+  const pkgPath = path.resolve(ROOT_DIR, 'package.json');
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {version?: string};
   const version = process.env.VITE_BUILD_VERSION?.trim() || pkg.version || '0.0.0';
   const sha = process.env.VITE_BUILD_SHA?.trim() || tryGit('git rev-parse HEAD') || 'local';
@@ -146,7 +149,7 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
+          const distDir = path.resolve(ROOT_DIR, 'dist');
           if (!fs.existsSync(distDir)) {
             return;
           }
@@ -167,8 +170,8 @@ export default defineConfig(() => {
           if (error) {
             return;
           }
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(ROOT_DIR, 'dist');
+          const srcAssets = path.resolve(ROOT_DIR, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
@@ -200,7 +203,7 @@ export default defineConfig(() => {
     resolve: {
       dedupe: ['react', 'react-dom'],
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(ROOT_DIR, '.'),
       },
     },
     server: {

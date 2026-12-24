@@ -8,6 +8,7 @@ interface DesktopBuildModalProps {
   canInstallPWA: boolean;
   onInstallPWA: () => void;
   isTauri?: boolean;
+  rustBuildInfo?: { version: string; fingerprint: string } | null;
   updateState?: UpdateCheckState;
   onCheckUpdates?: (repoSlug?: string) => void;
 }
@@ -41,6 +42,7 @@ export const DesktopBuildModal: React.FC<DesktopBuildModalProps> = ({
   canInstallPWA,
   onInstallPWA,
   isTauri,
+  rustBuildInfo,
   updateState,
   onCheckUpdates,
 }) => {
@@ -218,6 +220,11 @@ export const DesktopBuildModal: React.FC<DesktopBuildModalProps> = ({
                 Build: <strong className="text-[var(--text-primary)]">v{BUILD_INFO.version}</strong> ({BUILD_INFO.tag} · {BUILD_INFO.shortSha})
               </span>
               <span>Target: {BUILD_INFO.target}</span>
+              {rustBuildInfo && (
+                <span title={`Full frontend fingerprint: ${rustBuildInfo.fingerprint}`}>
+                  Shell: v{rustBuildInfo.version} ({rustBuildInfo.fingerprint.slice(0, 8)})
+                </span>
+              )}
               {BUILD_INFO.builtAt && <span>Built: {BUILD_INFO.builtAt}</span>}
             </div>
           </div>
